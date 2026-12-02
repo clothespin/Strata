@@ -24,8 +24,10 @@ class FakeEngine:
     """Speed = f(pcie_frac, spec_min_p, workers): the GEN line's tune keys arrive as `strata_tune`.
     `dies`: setting values whose engine exits during its first generation (the #267 class, mid-measurement)."""
 
-    def __init__(self, args, speed, info_workers=6, starts=None, adapt=None, read=None, reads=None, dies=()):
+    def __init__(self, args, speed, info_workers=6, starts=None, adapt=None, read=None, reads=None, dies=(), conf=None, tunes=None):
         self.args = list(args)
+        self.conf_bonus = (conf or {}).get(CAL.arg_value(args, "--draft-conf"), 1.0)   # DFlash2: speed factor per --draft-conf value
+        self.tunes = tunes                                                           # every per-request strata_tune the engine saw
         self.read, self.reads = read, reads      # prompt read speed = read(prefill_pipe); the values it read with
         self.adapt_bonus = (adapt or {}).get(CAL.arg_value(args, "--adapt-swaps"), 1.0)
         w = CAL.arg_value(args, "--pool-workers")
@@ -45,8 +47,10 @@ class FakeEngine:
             raise RuntimeError("the engine exited: ERR verify: the adaptive tier's copies for layer 47 never landed"
                                " (the copy stream itself is not drained); restart the engine")
         tune = sampling.get("strata_tune") or {}
+        if self.tunes is not None:
+            self.tunes.append(dict(tune))
         rate = self.speed(tune.get("pcie_frac", 0.55), tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
-        rate *= self.adapt_bonus
+        rate *= self.adapt_bonus * self.conf_bonus
         for _ in range(max_new):
             yield 1
         self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
@@ -58,13 +62,16 @@ class FakeEngine:
 
 
 BASE = ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--max-context", "8192"]
+# what the server starts a DFlash2 engine with (serve.server.engine_args): no --mtp, no --spec-min-p, the confidence set
+DF2_BASE = ["--pack", "p", "--draft", "dflash2", "--draft-model", "m.pack", "--draft-fallback", "none",
+            "--spec", "6", "--draft-conf", "0.7", "--max-context", "8192"]
 
 
 class Calibrate(unittest.TestCase):
-    def run_with(self, speed, workers=6, base=BASE, adapt=None, read=None, reads=None, dies=()):
+    def run_with(self, speed, workers=6, base=BASE, adapt=None, read=None, reads=None, dies=(), conf=None, tunes=None):
         starts = []
         res = CAL.measure(base, [[1, 2, 3]] * 3,
-                          lambda a: FakeEngine(a, speed, workers, starts, adapt, read, reads, dies),
+                          lambda a: FakeEngine(a, speed, workers, starts, adapt, read, reads, dies, conf, tunes),
                           say=lambda *_: None, long_prompt=lambda i, n: [1] * n)
         return res, starts
 
@@ -192,6 +199,84 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(res["settings"].get("--pcie-frac"), "0.20")
         self.assertEqual(res["settings"].get("--spec-min-p"), "0.70")
         self.assertNotIn("--pool-workers", res["settings"])
+
+    # --- DFlash2: its window is --draft-conf's (window_rule.hpp), so the sweep measures that and never the MTP's draft floor ---
+
+    def test_dflash2_is_recognised_only_with_a_confidence(self):
+        self.assertEqual(CAL.draft_conf_of(DF2_BASE), 0.7)
+        self.assertIsNone(CAL.draft_conf_of(BASE))                                           # the MTP
+        self.assertIsNone(CAL.draft_conf_of(CAL.with_arg(DF2_BASE, "--draft-conf", None)))   # no confidence: --spec-min-p still decides
+        self.assertIsNone(CAL.draft_conf_of(CAL.with_arg(DF2_BASE, "--draft-conf", "0")))
+        self.assertIsNone(CAL.draft_conf_of(CAL.with_arg(DF2_BASE, "--draft", "mtp")))
+
+    def test_dflash2_never_sends_or_measures_the_mtp_floor(self):
+        tunes = []
+        res, starts = self.run_with(lambda f, p, w: 50.0, base=DF2_BASE, tunes=tunes)
+        self.assertTrue(tunes)
+        self.assertTrue(all("spec_min_p" not in t for t in tunes))                      # per request: the PCIe share only
+        self.assertTrue(all(CAL.arg_value(a, "--spec-min-p") is None for a in starts))  # nor as a start option
+        self.assertEqual(res["report"]["min_p_sweep"], {})
+        self.assertEqual(res["report"]["default"]["draft_conf"], 0.7)
+        self.assertEqual(res["settings"], {})
+
+    def test_dflash2_sweep_stages(self):
+        events = []
+        CAL.measure(DF2_BASE, [[1, 2, 3]] * 3, lambda args: FakeEngine(args, lambda *_: 50.0),
+                    say=lambda *_: None, progress=lambda *item: events.append(item))
+        stages = list(dict.fromkeys(stage for stage, _, _ in events))
+        self.assertEqual(stages, ["loading", "pcie_share", "confirmation", "draft_conf", "cpu_workers", "expert_tier"])
+        readings = [(done, total) for stage, done, total in events if stage == "draft_conf"]
+        self.assertEqual(readings[0], (0, 4))
+        self.assertEqual(readings[-1], (4, 4))
+
+    def test_dflash2_finds_a_better_confidence(self):
+        res, starts = self.run_with(lambda f, p, w: 50.0, base=DF2_BASE, conf={"0.5": 1.2})
+        self.assertEqual(res["settings"], {"--draft-conf": "0.5"})
+        self.assertEqual(list(res["report"]["draft_conf"]), ["0.35", "0.5", "0.7", "0.8"])
+        confs = len(set(CAL.DRAFT_CONFS) | {0.7})
+        # one start per confidence (the config's own among them), per worker count and per tier candidate, plus the sweep
+        self.assertEqual(len(starts), 1 + confs + len(CAL.worker_candidates(6)) + len(CAL.ADAPT_CANDIDATES))
+        self.assertEqual(CAL.arg_value(starts[0], "--draft-conf"), "0.7")           # measured against the config's own
+        self.assertEqual([CAL.arg_value(a, "--draft-conf") for a in starts[1:1 + confs]], ["0.35", "0.5", "0.7", "0.8"])
+        # what follows runs with the winner
+        self.assertTrue(all(CAL.arg_value(a, "--draft-conf") == "0.5" for a in starts[1 + confs:]))
+
+    def test_dflash2_small_confidence_gain_is_noise(self):
+        res, _ = self.run_with(lambda f, p, w: 50.0, base=DF2_BASE, conf={"0.8": 1.02})
+        self.assertEqual(res["settings"], {})
+
+    def test_dflash2_keeps_the_config_s_own_confidence_among_the_candidates(self):
+        res, starts = self.run_with(lambda f, p, w: 50.0, base=CAL.with_arg(DF2_BASE, "--draft-conf", "0.6"))
+        self.assertEqual(list(res["report"]["draft_conf"]), ["0.35", "0.5", "0.6", "0.7", "0.8"])
+        self.assertEqual(res["settings"], {})
+
+    def test_dflash2_pcie_share_carries_into_the_confidence_starts(self):
+        res, starts = self.run_with(lambda f, p, w: 60.0 if abs(f - 0.2) < 1e-6 else 50.0, base=DF2_BASE)
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.20"})
+        self.assertTrue(all(CAL.arg_value(a, "--pcie-frac") == "0.20" for a in starts[1:1 + len(CAL.DRAFT_CONFS)]))
+
+    def test_dflash2_a_failed_confidence_start_drops_only_that_value(self):
+        def start(args):
+            if CAL.arg_value(args, "--draft-conf") == "0.35":
+                raise RuntimeError("the engine exited before it was ready")
+            return FakeEngine(args, lambda *_: 50.0, conf={"0.8": 1.2})
+        res = CAL.measure(DF2_BASE, [[1, 2, 3]] * 3, start, say=lambda *_: None)
+        self.assertIn("draft confidence 0.35", res["report"]["failed_starts"])
+        self.assertEqual(res["settings"], {"--draft-conf": "0.8"})
+
+    def test_apply_dflash2(self):
+        a = CAL.apply(DF2_BASE, {"--pcie-frac": "0.35", "--draft-conf": "0.5"})
+        self.assertEqual(CAL.arg_value(a, "--draft-conf"), "0.5")
+        self.assertEqual(a.count("--draft-conf"), 1)
+        self.assertEqual(CAL.arg_value(a, "--pcie-frac"), "0.35")
+        self.assertIsNone(CAL.arg_value(a, "--spec-min-p"))      # no MTP floor put back into a DFlash2 engine
+        b = CAL.apply(DF2_BASE, {})
+        self.assertEqual(CAL.arg_value(b, "--draft-conf"), "0.7")   # the confidence is the server's to derive: only a measured one is written
+        self.assertIsNone(CAL.arg_value(b, "--spec-min-p"))
+        # a config's stored args carry no --draft (the "drafting" key makes it at start): they keep the MTP's default
+        stored = CAL.apply(["--pack", "p", "--spec", "4"], {"--draft-conf": "0.5"})
+        self.assertEqual(CAL.arg_value(stored, "--spec-min-p"), "0.5")
+        self.assertEqual(CAL.arg_value(stored, "--draft-conf"), "0.5")
 
     def test_fewer_workers(self):
         # a hybrid CPU: half the workers is 20% faster

@@ -6,6 +6,8 @@ measured on (a Ryzen 5 7600 + RTX 5070 on PCIe 5):
                   on the CPU.  A fast PCIe link and a slow CPU want more; a laptop's x8 link or a fast CPU want less.
   --spec-min-p    how sure the draft layer must be to extend a verify window by another guess.  A slower CPU pays more
                   per extra window row (more experts per window), so it wants a higher floor.
+                  With DFlash2 (--draft dflash2 --draft-conf C) the draft floor does nothing: C ends the window instead, so
+                  that engine is measured on --draft-conf, one engine start per value (0.35 0.5 0.7 0.8 and its own).
   --pool-workers  the CPU threads that compute experts.  Every physical core is not always best: on hybrid CPUs the
                   efficiency cores can make the whole window wait for them.
   --adapt-every / --adapt-swaps / --adapt-decay
@@ -56,7 +58,12 @@ sys.path.insert(0, str(ROOT))
 MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
 PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)   # 1.0: every miss over PCIe, the CPU pool gets no expert
 SPEC_MIN_PS = (0.3, 0.5, 0.7)
-SWEEP_ROUNDS = 3                   # how many times the sweep visits each value (see `sweep`)
+# DFlash2 (--draft dflash2 with --draft-conf): the window ends where the product of the selector's probabilities falls below --draft-conf, and with that
+# set --spec-min-p changes nothing (engine/include/strata/spec/window_rule.hpp), so the MTP's draft floor above would measure the same engine three times.
+# The confidence is a start option, not a per-request key: one engine start per value.  The server's own ladder (strata_control/drafting.py CONF_STEPS), plus
+# the value the config runs with.
+DRAFT_CONFS = (0.35, 0.5, 0.7, 0.8)
+SWEEP_ROUNDS = 3                  # how many times the sweep visits each value (see `sweep`)
 # the adaptive tier's candidates (every, swaps, decay) against the engine's own (None): swapping more and remembering
 # longer, the rest of the set as the engine has it
 # HIP: the shared-expert stream fork, off (the HIP default) against on; an engine environment variable, not an argument
@@ -98,6 +105,18 @@ def chat_ids(tok, text: str) -> list[int]:
 
 def arg_value(args: list[str], flag: str) -> str | None:
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+
+def draft_conf_of(args: list[str]) -> float | None:
+    """The --draft-conf of an engine that drafts with DFlash2 (--draft dflash2 and a --draft-conf), else None: the MTP's, or a DFlash2 without a
+    confidence, whose window --spec-min-p still decides."""
+    if arg_value(args, "--draft") != "dflash2":
+        return None
+    try:
+        conf = float(arg_value(args, "--draft-conf"))
+    except (TypeError, ValueError):
+        return None
+    return conf if conf > 0.0 else None
 
 
 def with_arg(args: list[str], flag: str, value: str | None) -> list[str]:
@@ -329,6 +348,11 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
     _progress(progress, "loading", 0, 1)
     say("  Loading the model for the measurements ...")
     base_args = apply(base_args, {})                   # the product defaults: what the measurements must beat
+    df2_conf = draft_conf_of(base_args)                # a DFlash2 engine: --draft-conf sets its window, so --spec-min-p is neither sent nor measured
+
+    def tune_of(pcie, minp) -> dict:
+        return {"pcie_frac": pcie} if df2_conf is not None else {"pcie_frac": pcie, "spec_min_p": minp}
+
     eng = start_engine(base_args)
     try:
         info = dict(getattr(eng, "info", {}) or {})
@@ -349,13 +373,17 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
             pipe, rep_pipe = measure_pipe(eng, long_prompt, say)
             report.update(rep_pipe)
         # 1. the PCIe share, at the default draft floor
-        by_pcie = sweep(s, sorted(set(PCIE_FRACS) | {round(d_pcie, 2)}), {"spec_min_p": d_minp}, "pcie_frac",
-                        "PCIe share", say, progress, "pcie_share")
+        by_pcie = sweep(s, sorted(set(PCIE_FRACS) | {round(d_pcie, 2)}), {} if df2_conf is not None else {"spec_min_p": d_minp},
+                        "pcie_frac", "PCIe share", say, progress, "pcie_share")
         best_pcie = max(by_pcie, key=lambda k: statistics.median(by_pcie[k]))
-        # 2. the draft floor, at that share
-        by_minp = sweep(s, sorted(set(SPEC_MIN_PS) | {round(d_minp, 2)}), {"pcie_frac": best_pcie}, "spec_min_p",
-                        "draft floor", say, progress, "draft_floor")
-        best_minp = max(by_minp, key=lambda k: statistics.median(by_minp[k]))
+        # 2. the draft floor, at that share.  A DFlash2 engine has none to measure: its draft confidence is a start option,
+        # measured below with one start per value.
+        if df2_conf is None:
+            by_minp = sweep(s, sorted(set(SPEC_MIN_PS) | {round(d_minp, 2)}), {"pcie_frac": best_pcie}, "spec_min_p",
+                            "draft floor", say, progress, "draft_floor")
+            best_minp = max(by_minp, key=lambda k: statistics.median(by_minp[k]))
+        else:
+            by_minp, best_minp = {}, round(d_minp, 2)
         # 3. the winner against the default, interleaved, the same number of rounds
         dflt, cand = (round(d_pcie, 2), round(d_minp, 2)), (best_pcie, best_minp)
         confirm = {dflt: [], cand: []}
@@ -364,12 +392,13 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
         if cand != dflt:
             for _ in range(SWEEP_ROUNDS):
                 for k in (dflt, cand):
-                    confirm[k].append(s.rate({"pcie_frac": k[0], "spec_min_p": k[1]}))
+                    confirm[k].append(s.rate(tune_of(k[0], k[1])))
                     _progress(progress, "confirmation", sum(map(len, confirm.values())), confirm_total)
         else:
             _progress(progress, "confirmation", 1, 1)
         chosen = pick(confirm, dflt) if cand != dflt else dflt
-        report.update(default={"pcie_frac": dflt[0], "spec_min_p": dflt[1], "pool_workers": d_workers},
+        report.update(default={"pcie_frac": dflt[0], "spec_min_p": dflt[1], "pool_workers": d_workers,
+                               **({"draft_conf": df2_conf} if df2_conf is not None else {})},
                       pcie_sweep={str(k): v for k, v in by_pcie.items()},
                       min_p_sweep={str(k): v for k, v in by_minp.items()},
                       confirm={f"{k[0]}/{k[1]}": v for k, v in confirm.items()})
@@ -380,12 +409,39 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
         settings["--prefill-pipe"] = str(int(pipe))
     if chosen != dflt:
         settings["--pcie-frac"] = f"{chosen[0]:.2f}"
-        settings["--spec-min-p"] = f"{chosen[1]:.2f}"
+        if df2_conf is None:
+            settings["--spec-min-p"] = f"{chosen[1]:.2f}"
     base_rate = statistics.median(confirm[chosen]) if confirm.get(chosen) else None
+    # 3b. DFlash2: the draft confidence (a restart each), at the PCIe share chosen: what step 2's draft floor is to the MTP, as a start option.
+    # A start that fails or an engine that dies mid-measurement is that value losing (#1337), like the worker counts below.
+    if df2_conf is not None:
+        d_conf = round(df2_conf, 2)
+        confs = sorted(set(DRAFT_CONFS) | {d_conf})
+        tuned = with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}")
+        by_conf = {}
+        _progress(progress, "draft_conf", 0, len(confs))
+        for index, c in enumerate(confs, 1):
+            _check_cancel(cancel_event)
+            own = " (the config's own)" if c == d_conf else ""
+            say(f"  Measuring the draft confidence {c:g}{own} (restarts the engine) ...")
+            measure_candidate(start_engine, with_arg(tuned, "--draft-conf", f"{c:g}"), f"draft confidence {c:g}", say, report,
+                              by_conf, c, ids_list, cancel_event=cancel_event)
+            _progress(progress, "draft_conf", index, len(confs))
+        report["draft_conf"] = {str(k): v for k, v in by_conf.items()}
+        c_best = pick(by_conf, d_conf) if by_conf else d_conf
+        if c_best != d_conf:
+            settings["--draft-conf"] = f"{c_best:g}"
+            base_rate = statistics.median(by_conf[c_best])
+        elif by_conf.get(d_conf):
+            base_rate = statistics.median(by_conf[d_conf])
     # 4. fewer CPU workers (a restart each), with the chosen settings.  #1337's rule covers a death during a
     # measurement too: an engine that exits mid-rate is that candidate losing; the measurements so far stay.
     if d_workers and len(worker_candidates(d_workers, extra_workers)) > 1:
-        tuned = with_arg(with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}"), "--spec-min-p", f"{chosen[1]:.2f}")
+        tuned = with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}")
+        if df2_conf is None:
+            tuned = with_arg(tuned, "--spec-min-p", f"{chosen[1]:.2f}")
+        elif "--draft-conf" in settings:
+            tuned = with_arg(tuned, "--draft-conf", settings["--draft-conf"])
         by_workers = {}
         workers = worker_candidates(d_workers, extra_workers)
         _progress(progress, "cpu_workers", 0, len(workers))
@@ -527,8 +583,13 @@ def apply(args: list[str], settings: dict) -> list[str]:
     default (setup's --spec-min-p 0.5, the engine's own PCIe share and worker count), so an older calibration's
     values never linger."""
     out = list(args)
+    dflash2 = draft_conf_of(args) is not None
     for flag, default in DEFAULTS.items():
+        if dflash2 and flag == "--spec-min-p":
+            default = None                      # a DFlash2 engine's window is --draft-conf's: there is no draft floor to put back
         out = with_arg(out, flag, settings.get(flag, default))
+    if "--draft-conf" in settings:              # a DFlash2 calibration's draft confidence (a config without one keeps the server's own)
+        out = with_arg(out, "--draft-conf", settings["--draft-conf"])
     return out
 
 
