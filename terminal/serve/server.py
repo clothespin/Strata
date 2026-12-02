@@ -6910,9 +6910,12 @@ class Service:
                                 yield "event", ev
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
-                            if dead is not None:
-                                names = [x for x in markup_names(hold.text) if x not in declared]
-                                kind = "rejected" if names else dead[1]
+                            # a closing tag that closes nothing, alone on the last line (`</br>` where the call
+                            # belongs, then the stop): held back the same way, and the end is written again once
+                            stray = hold.stray_tail() if dead is None and not hold.calls else None
+                            if dead is not None or stray is not None:
+                                names = [x for x in markup_names(hold.text) if x not in declared] if dead is not None else []
+                                kind = "stray_closer" if dead is None else "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 retry_form = ("inkling" if self.parser_cls is InklingOutputParser
                                               else "hy4" if self.parser_cls is Hy4OutputParser
@@ -6937,7 +6940,9 @@ class Service:
                                         t = self.totals
                                         t["tool_markup_retries"] = t.get("tool_markup_retries", 0) + 1
                                         t["tool_calls_unread"] = t.get("tool_calls_unread", 0) + parser.unread
-                                    print(f"[strata] the reply ended in tool-call markup that is no call ({kind}"
+                                    print(("[strata] the reply ended in a stray closing tag where a call belongs ("
+                                           f"</{stray}>" if dead is None else
+                                           f"[strata] the reply ended in tool-call markup that is no call ({kind}")
                                           + (f": {', '.join(names[:3])}" if names else "") + (f", closest declared "
                                           f"{near}" if near else "") + f"; {len(dropped)} characters held back): writing "
                                           "the reply's end again once (STRATA_TOOL_MARKUP_RETRY=0 turns this off)",
