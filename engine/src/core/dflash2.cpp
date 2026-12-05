@@ -1407,6 +1407,22 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
+    if (n_new > kRows) {
+        // a prompt-lookup window longer than the block (up to 16 rows) was accepted: the oldest rows go in as context first, then the newest
+        // kRows rows move to the front of the tap buffer, where the captured draft graph reads them (row by row, ascending: a row never
+        // overlaps the one it is copied from, since the shift is at least one row)
+        const int n_ctx = n_new - kRows;
+        if (!context(taps, n_ctx, pos0, err)) return false;
+        const size_t row = (size_t) taps_.size() * (size_t) N_ * sizeof(float);
+        char* t = reinterpret_cast<char*>(const_cast<float*>(taps));
+        for (int i = 0; i < kRows; ++i)
+            if (cudaMemcpyAsync(t + (size_t) i * row, t + (size_t) (i + n_ctx) * row, row, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        pos0 += n_ctx;
+        n_new = kRows;
+    }
     const Clock::time_point t0 = Clock::now();
     const bool wide = n_new > kRows;
     if (wide) {
