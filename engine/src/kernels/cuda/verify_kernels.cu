@@ -9,6 +9,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -2922,7 +2923,12 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const float*, int32_t*, float*, int,
     const int32_t*, const uint8_t*,
     const unsigned long long*, long long,
-    int32_t*, long long, volatile uint32_t*) {}
+    int32_t* __restrict__, long long, volatile uint32_t*) {}
+__global__ void __launch_bounds__(128) route_and_plan_256x8_m4_pf_kernel(   // (STRATA_ROUTE_PF's, sm_86 only: the same stub)
+    const float* __restrict__, int32_t* __restrict__, float* __restrict__, int,
+    const int32_t* __restrict__, const uint8_t*,
+    const unsigned long long*, long long,
+    int32_t* __restrict__, long long, volatile uint32_t*) {}
 #endif
 __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     const float* logits_, int32_t* ids_, float* weights_, int n_tok,
