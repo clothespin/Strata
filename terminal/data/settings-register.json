@@ -3132,7 +3132,7 @@
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "program",
-   "note": "[auto] documented for users (docs/BATCHING.md:25)",
+   "note": "dec2: 0 = no slot drafts. Default on sm_86 / q4_lite for a server of 2+ slots with --mtp on one card: adaptive (one MTP proposal a slot while at most STRATA_BATCH_MTP_SLOTS slots are active); 1 (or --batch-mtp) drafts in every window. Was: [auto] documented for users (docs/BATCHING.md:25)",
    "retire_after": "",
    "retired_in": ""
   },
