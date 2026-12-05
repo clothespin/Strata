@@ -61,6 +61,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
 /// Batch windows: up to kVerifyMaxT slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+constexpr int kGdnGroupsMax = 16;   ///< slot groups one gdn_step_norm_groups launch takes (the CUDA batch path uses 9..16 on the q4_lite build only)
 struct GdnGroups {
     float* state[kVerifyMaxT] = {};
     const int32_t* keep[kVerifyMaxT] = {};

@@ -5,7 +5,7 @@
 //   2. qsa_decode_attn_batch_rows == qsa_decode_attn_batch, one call per row, each row over its OWN K/V pools
 //      (int8 codes + scales, and fp16);
 //   3. gdn_step_norm_groups    == gdn_step_norm_multi, one call per slot group, in the window (all outputs, the state
-//      untouched) and in the 1-row commit (the state written after `keep` tokens).
+//      untouched) and in the 1-row commit (the state written after `keep` tokens), 1..16 groups (kGdnGroupsMax).
 // Every case compares with memcmp, not a tolerance. Usage: batch_rows_parity
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -486,6 +486,9 @@ int main(int argc, char** argv) {
     gdn_case({2, 2, 2, 2}, false);
     gdn_case({1, 3, 2, 1, 1}, false);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, false);
+    gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, false);                   // 9..16 slots (kGdnGroupsMax 16, the q4_lite batch path)
+    gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, false);
+    gdn_case({2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1}, false);
     gdn_case({1}, true);
     gdn_case({1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
@@ -496,6 +499,8 @@ int main(int argc, char** argv) {
         gdn_case(std::vector<int>(16, 1), true);
         conv_case(std::vector<int>(16, 1), false);
         conv_case(std::vector<int>(16, 1), true);
+        gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1}, true);
+        gdn_case({1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, true);
     }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     indexed_plan_boundaries();
