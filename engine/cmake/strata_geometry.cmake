@@ -36,25 +36,17 @@ endif()
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 #
-# FORK (Ian, 2026-12-05): that gate is right for the released families and wrong for this fork, whose production engine is the
-# Flash-Next shape carrying alesha-pro's Looped Qwen3.8-Flash-Next adapter (docs/LOOPED_ADAPTER.md, feat/looped-qwen4exp): with the
-# gate alone, a -DSTRATA_GEOMETRY=flash_next engine does not parse --loop-adapter at all ("unknown argument", engine exits at start)
-# and the strata-signal-ap-iq4_xs-looped preset cannot load. STRATA_LOOP turns the same macro on for any geometry; -DSTRATA_LOOP=OFF
-# restores upstream's rule byte-for-byte. The adapter stays opt-in at run time: without --loop-adapter the engine runs the stock forward path.
+# FORK (Ian, 2026-12-05): STRATA_LOOP turns the same macro on for any geometry, for a Flash-Next shape carrying alesha-pro's
+# Looped Qwen3.8-Flash-Next adapter (docs/LOOPED_ADAPTER.md, feat/looped-qwen4exp): with the gate alone, a -DSTRATA_GEOMETRY=flash_next
+# engine does not parse --loop-adapter at all ("unknown argument", engine exits at start).
 #
-# Default: ON on the CUDA lane, OFF everywhere else. The Loop is only ever compiled for CUDA (loop_adapter.cu + cuBLAS,
-# strata_gpu_engine.cmake:124); the HIP and SYCL lanes build the same sources from .github/workflows/backends.yml and have never
-# compiled the macro-on text of a Flash-Next shape, so they keep the default off and stay what upstream builds. Metal needs nothing
-# here: engine/metal/CMakeLists.txt:20-21 forces STRATA_WITH_LOOP_BUILD off and removes the definition after including this file.
-# Caveat of a cached option: this file runs before engine/CMakeLists.txt declares STRATA_ENABLE_CUDA (:95), so the default reads what
-# the configure line passed. Every real entry point does (tools/packaging/build_cuda_linux.sh:45, terminal/setup.py:7399, the presets);
-# a build folder that turns CUDA on only in a LATER configure must say -DSTRATA_LOOP=ON once, like the q4_opt gate above already must.
-if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
-  set(_strata_loop_default ON)
-else()
-  set(_strata_loop_default OFF)
-endif()
-option(STRATA_LOOP "compile the looped-core adapter (--loop-adapter) into this build whatever STRATA_GEOMETRY says" ${_strata_loop_default})
+# Default: OFF everywhere (Ian, 2026-12-06). With it compiled in and the adapter in use, the production Flash-Next engine ran its
+# streams into reasoning loops (the owner's observation, not a measured benchmark); a build that wants the adapter says
+# -DSTRATA_LOOP=ON once. The adapter stays opt-in at run time either way: without --loop-adapter the engine runs the stock forward
+# path. Metal needs nothing here: engine/metal/CMakeLists.txt:20-21 forces STRATA_WITH_LOOP_BUILD off and removes the definition
+# after including this file. A build folder configured while the default was ON keeps its cached ON until its configure line says
+# -DSTRATA_LOOP=OFF.
+option(STRATA_LOOP "compile the looped-core adapter (--loop-adapter) into this build whatever STRATA_GEOMETRY says" OFF)
 set(STRATA_WITH_LOOP_BUILD OFF)
 if((NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite") OR STRATA_LOOP)
   set(STRATA_WITH_LOOP_BUILD ON)
