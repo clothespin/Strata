@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(device);
     std::string err;
     const int64_t P = 4227, N = 4232;   // the resumed prefix and the prompt (the agent prompt's numbers)
+    const int64_t win = 2047;           // the window below the prompt that the first draft reads (both shipped drafters: 2048)
     float* dev = nullptr;
     std::printf("dflash2_ring_test%s\n", log_off_run ? " (STRATA_DF2_RING_LOG=0)" : "");
 
@@ -125,14 +126,14 @@ int main(int argc, char** argv) {
         bool cold = false;
         d.begin_request(ids.data(), N, P, &cold);
         int wt = 0;
-        const int bad = count_bad(d, ref, N - 2047, P, &wt);
+        const int bad = count_bad(d, ref, N - win, P, &wt);
         std::printf("    rebuilt %lld rows in %.1f ms, missing %lld, slots wrong %d (wrong tag %d), cold %d\n", (long long) d.last_rebuilt, d.last_ms, (long long) d.last_missing, bad, wt, (int) cold);
         if (log_off_run) {
             check(d.last_rebuilt == 0, "log off: nothing is rebuilt (the pre-log behaviour)");
             check(bad > 0, "log off: the overwritten part of the window is blank (the defect this fixes)");
         } else {
             check(bad == 0, "every slot of [n - 2047, resume) holds its row, bitwise the original update's");
-            check(d.last_rebuilt == (P + 600 - Dflash2Drafter::kRing) - (N - 2047), "only the overwritten slots were rebuilt (the others were already right)");
+            check(d.last_rebuilt == (P + 600 - Dflash2Drafter::kRing) - (N - win), "only the overwritten slots were rebuilt (the others were already right)");
             check(!cold, "not cold");
         }
         // the ring must go on working: feed the prompt's remaining rows and a decode row, no stray tags
@@ -157,12 +158,12 @@ int main(int argc, char** argv) {
         bool cold = true;
         d.begin_request(ids.data(), N, P, &cold);
         int wt = 0;
-        const int bad = count_bad(d, ref, N - 2047, P, &wt);
+        const int bad = count_bad(d, ref, N - win, P, &wt);
         std::printf("    stash hits %lld, rebuilt %lld rows in %.1f ms (swap %d), slots wrong %d (wrong tag %d), stash %.1f MiB\n", (long long) d.ring_stats.stash_hits,
                     (long long) d.last_rebuilt, d.last_ms, (int) d.last_swapped, bad, wt, (double) d.ring_stash_bytes() / 1048576.0);
         check(d.ring_stats.stash_hits == 1 && d.last_swapped, "the parked lineage came back from the stash");
         check(bad == 0, "every slot of [n - 2047, resume) holds its row, bitwise the original update's");
-        check(d.last_rebuilt == P - (N - 2047), "the whole window below resume was rebuilt (a new epoch)");
+        check(d.last_rebuilt == P - (N - win), "the whole window below resume was rebuilt (a new epoch)");
         check(!cold, "not cold");
     }
     {   // ---- 3 branch
@@ -182,7 +183,7 @@ int main(int argc, char** argv) {
         bool cold = true;
         d.begin_request(ids.data(), N, P, &cold);
         int wt = 0;
-        const int bad = count_bad(d, ref, N - 2047, P, &wt);
+        const int bad = count_bad(d, ref, N - win, P, &wt);
         std::printf("    stash hits %lld, rebuilt %lld rows, missing %lld, slots wrong %d (wrong tag %d)\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt,
                     (long long) d.last_missing, bad, wt);
         check(d.ring_stats.stash_hits >= 1, "the old branch was kept (copy on write) and came back");

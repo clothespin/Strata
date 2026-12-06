@@ -5,8 +5,11 @@
 The case: n_ctx random tap rows (positions 0 .. n_ctx-1), an anchor token at position n_ctx, a head of `vp` random rows (Q8_0, the draft vocabulary
 subset path: dvocab maps a row to a token id) and the target embedding rows of the anchor and the mask token.  The torch port (dflash2_ref.py,
 equal to z-lab's module) gives the reference: the final normalized block rows, the walk's tokens and their probabilities.  A context longer than the
-2048-token window exercises the ring wrap and the window mask.
+2048-token window exercises the ring wrap and the window mask.  The hidden size and vocabulary come from the
+config.json (Qwen3.8-Flash-Next: 2560, Qwen4-35B-A3B: 2048); the case header's fourth word carries H (older
+cases wrote 0, which dflash2_parity reads as 2560).  Both drafters have five taps.
 """
+import json
 import struct
 import sys
 from pathlib import Path
@@ -45,10 +48,15 @@ def main():
     vp = int(sys.argv[5]) if len(sys.argv) > 5 else 20000
     seed = int(sys.argv[6]) if len(sys.argv) > 6 else 1
     rng = np.random.default_rng(seed)
-    H, V = 2560, 248320
-    mask_id = 248077
+    cfg = json.load(open(cfgp))
+    dc = cfg["dflash_config"]
+    H, V = cfg["hidden_size"], cfg["vocab_size"]
+    mask_id = dc["mask_token_id"]
+    tap_ids = dc["target_layer_ids"]
+    if len(tap_ids) != 5:
+        raise SystemExit("this case writer is for the 5-tap drafters (Flash-Next and Qwen4)")
     anchor = int(rng.integers(1000, 200000))
-    taps = (rng.standard_normal((n_ctx, 5 * H)) * 1.0).astype(np.float32)
+    taps = (rng.standard_normal((n_ctx, len(tap_ids) * H)) * 1.0).astype(np.float32)
     emb = (rng.standard_normal((2, H)) * 1.0).astype(np.float32)
     dvocab = np.sort(rng.choice(V, size=vp, replace=False)).astype(np.int32)
     head = (rng.standard_normal((vp, H)) * 0.05).astype(np.float32)
@@ -73,7 +81,7 @@ def main():
         pred = int(cand[i][j])
         toks.append(pred)
     with open(out, "wb") as f:
-        f.write(struct.pack("<4i", n_ctx, anchor, vp, 0))
+        f.write(struct.pack("<4i", n_ctx, anchor, vp, H))
         f.write(taps.tobytes())
         f.write(emb.tobytes())
         f.write(dvocab.tobytes())

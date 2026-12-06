@@ -402,6 +402,9 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = qgroup / groups_per_kv;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int kvh = qb / qgroups, qg = qb % qgroups;
+    const int head0 = kvh * (n_heads / n_kv) + qg * kDf2Gqa;
+    const int qblocks = n_kv * qgroups;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
@@ -631,6 +634,9 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int wk = warp & 1;       // 0..1: 16 keys (S) or 64 dims (PV)
     const int g = lane >> 2;       // 0..7
     const int tig = lane & 3;      // 0..3
+    const int kvh = qb / qgroups, qg = qb % qgroups;
+    const int head0 = kvh * (n_heads / n_kv) + qg * kDf2Gqa;
+    const int qblocks = n_kv * qgroups;
 
     pdl_wait();
     const int s = *anchor_pos;

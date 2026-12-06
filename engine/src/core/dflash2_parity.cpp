@@ -3,7 +3,8 @@
 //     dflash2_parity <pack> <case.bin> [rounds]
 //
 // case.bin comes from tools/dflash2/mk_parity_case.py: n_ctx random tap rows, an anchor, a random Q8_0 head over a draft-vocabulary subset, the
-// target embedding rows of the anchor and the mask token, and the torch answer (tokens, probabilities, the 8 final normalized rows).  The engine's
+// target embedding rows of the anchor and the mask token, and the torch answer (tokens, probabilities, the 8 final normalized rows).  Its header's
+// fourth word is the drafter's hidden size (0: Flash-Next's 2560), so the Flash-Next and Qwen4-35B-A3B packs share the format.  The engine's
 // drafter reads the same pack (Q8_0 weights, Q8_1 activations), so the rows agree to quantization noise, not bitwise: the test checks the rows'
 // cosine similarity, the walk's tokens and the time of a round.
 #include "strata/core/dflash2.hpp"
@@ -27,7 +28,8 @@ int main(int argc, char** argv) {
     int32_t hdr[4];
     if (std::fread(hdr, 4, 4, f) != 4) return 2;
     const int n_ctx = hdr[0], anchor = hdr[1], vp = hdr[2];
-    const int H = 2560, tapn = 5 * H;
+    const int H = hdr[3] > 0 ? hdr[3] : 2560;   // v1 cases carry the drafter's hidden size in the spare word; older ones are Flash-Next's 2560
+    const int tapn = 5 * H;
     std::vector<float> taps((size_t) n_ctx * tapn), emb(2 * H), fn_ref(8 * H);
     std::vector<int32_t> dvocab(vp), tok_ref(7);
     std::vector<float> prob_ref(7);
@@ -42,6 +44,10 @@ int main(int argc, char** argv) {
     std::string err;
     Dflash2Drafter d;
     if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (d.n_embd() != H || d.n_taps() != 5) {
+        std::fprintf(stderr, "case is for hidden %d with %d taps, the pack is hidden %d with %d taps\n", H, 5, d.n_embd(), d.n_taps());
+        return 2;
+    }
     float *d_taps = nullptr, *d_emb = nullptr;
     uint8_t* d_head = nullptr;
     cudaMalloc((void**) &d_taps, taps.size() * 4);
