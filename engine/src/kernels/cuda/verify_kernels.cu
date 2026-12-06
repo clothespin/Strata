@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
-        if constexpr (ALL_OUT && Q) xq += (size_t) f * (size_t) (S * h_v / 32);
+        if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
     }
