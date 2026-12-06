@@ -206,7 +206,6 @@ private:
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
-    int dyn_stride_ = 640;          // a conv projection's row: 4 * groups (two sides x two taps)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;

@@ -316,7 +316,6 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
-    dyn_stride_ = 4 * (N_ / group_);
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -823,7 +822,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     device_ = parent.device_;
     const OnDevice on_device(device_);
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
-    group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_; dyn_stride_ = parent.dyn_stride_;
+    group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
     return make_streams(err) && alloc(err);
@@ -1105,7 +1104,6 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     const size_t rows = pos.size();
     const size_t blocks = N_ / 32;
     const size_t cap = (size_t) kRing;   // a window is at most 2048 rows
-    const size_t n_embd = (size_t) N_, n_scales = (size_t) (N_ / 32);
     if (rb_q_ == nullptr) {
         if (cudaMalloc((void**) &rb_q_, (cap + kRows) * N_) != cudaSuccess || cudaMalloc((void**) &rb_d_, (cap + kRows) * blocks * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
@@ -1407,22 +1405,6 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
-    if (n_new > kRows) {
-        // a prompt-lookup window longer than the block (up to 16 rows) was accepted: the oldest rows go in as context first, then the newest
-        // kRows rows move to the front of the tap buffer, where the captured draft graph reads them (row by row, ascending: a row never
-        // overlaps the one it is copied from, since the shift is at least one row)
-        const int n_ctx = n_new - kRows;
-        if (!context(taps, n_ctx, pos0, err)) return false;
-        const size_t row = (size_t) taps_.size() * (size_t) N_ * sizeof(float);
-        char* t = reinterpret_cast<char*>(const_cast<float*>(taps));
-        for (int i = 0; i < kRows; ++i)
-            if (cudaMemcpyAsync(t + (size_t) i * row, t + (size_t) (i + n_ctx) * row, row, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        pos0 += n_ctx;
-        n_new = kRows;
-    }
     const Clock::time_point t0 = Clock::now();
     const bool wide = n_new > kRows;
     if (wide) {

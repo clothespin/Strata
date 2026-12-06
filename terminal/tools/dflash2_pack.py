@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack a DFlash2 drafter (safetensors + config.json) into the engine's runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector] [--source NAME]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
 
 For Qwen3.8-Flash-Next (incoai/Qwen3.8-Flash-Next-DFlash2) and for Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2; pack it
@@ -121,18 +121,9 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, so
         tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
         blobs.append(data)
 
-    # The engine's attention kernels give each K/V head 4 query heads.  A drafter with more (Qwen4: 16 heads over 2 K/V heads, 8 each)
-    # is packed with every K/V head's k/v projection rows repeated `kv_dup` times, adjacent: head h becomes heads h*dup ... h*dup+dup-1,
-    # each serving 4 consecutive query heads - the same keys and values as the checkpoint's GQA, read by the existing kernels.
-    gqa = cfg["num_attention_heads"] // cfg["num_key_value_heads"]
-    kv_dup = gqa // 4 if gqa > 4 and gqa % 4 == 0 else 1
-    hd = cfg["head_dim"]
-
     def mat(name, new=None):
         w = load_tensor(f, name)
         assert w.ndim == 2
-        if kv_dup > 1 and (name.endswith("self_attn.k_proj.weight") or name.endswith("self_attn.v_proj.weight")):
-            w = np.repeat(w.reshape(-1, hd, w.shape[1]), kv_dup, axis=0).reshape(-1, w.shape[1])
         if q4:
             add(new or name, "q4_0", w.shape, quant_q4_0(w))
         else:
@@ -169,14 +160,12 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False, so
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
     meta = {
-        "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"] * kv_dup,
+        "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
         "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": source or src_label,
     }
-    if kv_dup > 1:
-        meta["kv_dup"] = kv_dup
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:
@@ -285,7 +274,7 @@ def main():
     flags = ("--q4_0", "--q4_0-selector")
     argv = sys.argv[1:]
     source = None
-    if "--source" in argv:   # --source NAME: the checkpoint the pack's "source" line names (default: the Flash-Next drafter's)
+    if "--source" in argv:   # --source NAME: the checkpoint the pack's "source" line names (default: detected from the config, the RadixArk Qwen4 drafter or the Flash-Next pin)
         i = argv.index("--source")
         if i + 1 >= len(argv):
             sys.exit("--source needs a name")
