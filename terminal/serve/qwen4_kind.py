@@ -318,7 +318,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             df2_active = False
             if announce:
                 drafting.remember_note(drafting.NOT_HERE)
-        args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
+        # The MTP layer goes, but a --spec the person set stays: it is the DFlash2 verify window here, not the
+        # MTP's.  GGUF_PLAIN_SPEC's 2 is only the floor a native pack needs, so keep the wider value when there is one.
+        kept_spec = args[args.index("--spec") + 1] if "--spec" in args and args.index("--spec") + 1 < len(args) else None
+        args = _without(args, ("--mtp", "--spec", "--spec-min-p"))
+        if kept_spec is not None:
+            args += ["--spec", kept_spec]
+        else:
+            args += qwen4_family.GGUF_PLAIN_SPEC
         mtp = None
         if had and announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)

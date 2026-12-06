@@ -2386,10 +2386,13 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("manual", "dflash2" if _flag_value(args, "--draft") == "dflash2" else "mtp")
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
-    mine = cfg.get("user_args") or []
+    # The person's own options: "user_args", plus the flags of "args" that differ from "args_written" (added or changed by hand
+    # since the last write) - the same rule strata_control/user_args.capture applies.  Without it an --spec set by hand in "args"
+    # was silently replaced by window_for()'s card rule below.  The drafter's own flags are left out: apply() decides those.
+    from . import user_args
+    mine = user_args.capture(cfg, skip=("--draft", "--draft-model", "--draft-fallback", "--mtp-draft-vocab", "--draft-tap"))
     q4_mode = q4_lite_draft_mode(cfg, family)
     if q4_mode is not None:
-        from . import user_args
         args = user_args.merge(args, cfg.get("user_args"))
         if q4_mode in ("off", "mtp"):
             base = strip_draft_flags(args)
