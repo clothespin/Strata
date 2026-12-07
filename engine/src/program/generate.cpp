@@ -19570,6 +19570,7 @@ int main(int argc, char** argv) {
                     nan_flush = true;
                     continue;
                 }
+                int committed = keep[b];   // rows of this window the slot keeps: fewer when its reply ends inside the window
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -19585,6 +19586,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        committed = j + 1;
                         prepare_finished_pad(b);
                         break;
                     }
@@ -19592,6 +19594,23 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
+                if (batch_df2 && !sl.active && committed > 0) {
+                    // The reply ended in this window: its committed rows still belong to the conversation the slot keeps.  Without them the drafter's
+                    // history stops short of it, and the next turn (in this slot, or after the hand-off to solo) finds no lineage that covers its
+                    // prefix and starts the drafter cold.  The tokens go into the history now; the rows' taps wait on the host, and the hand-off's
+                    // flush_deferred (or the next spare-row catch-up) writes them into the ring and its log.
+                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    d.note_rows(tok + first[t], committed, pos[first[t]]);
+                    if (d.has_deferred() && d.deferred_hi() != pos[first[t]] && !d.catch_up(d.deferred_hi(), err)) {
+                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                    float* dst = d.defer_rows(pos[first[t]], committed, err);
+                    if (dst == nullptr || !ver.gather_taps_host(dst, first[t], committed, err)) {
+                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                }
                 if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
