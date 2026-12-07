@@ -1072,6 +1072,14 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    /// --slot-context A,B,..: the context (cells) of each --batch slot's sessions, in slot order; a slot with no entry
+    /// gets --max-context, as every slot did before.  Each is at most --max-context: a conversation is read on the main
+    /// session first and then copied into its slot, so the main session must hold the longest one.  Smaller slots
+    /// take less VRAM and less pinned RAM (KV streaming), so a mix such as 524288,262144,262144 keeps one long
+    /// conversation and two shorter ones for what three full-size slots would cost two of.  A slot whose
+    /// conversation reaches its own end (not --max-context) ends with BDONE ... "grow", so the server can carry the
+    /// request on in a larger slot (or the solo path) instead of cutting the reply short.
+    std::vector<int64_t> slot_context;
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -1398,6 +1406,10 @@ void usage() {
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --slot-context A,B,.. --batch: each slot's own context in cells, in slot order (512k / 256k accepted; a slot\n"
+                 "                       with no entry gets --max-context, the most any may have); smaller slots cost less\n"
+                 "                       VRAM and pinned RAM, and a reply that fills one ends with BDONE \"grow\" so the\n"
+                 "                       server can carry it on in a larger slot\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
@@ -4289,6 +4301,23 @@ int main(int argc, char** argv) {
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--slot-context") {
+            o.slot_context.clear();
+            const char* v = next("--slot-context");
+            for (const char* q = v; q != nullptr && *q != '\0';) {
+                while (*q == ',' || *q == ' ') ++q;
+                if (*q == '\0') break;
+                char* e = nullptr;
+                long long c = std::strtoll(q, &e, 10);
+                if (e == q || c <= 0) {
+                    std::fprintf(stderr, "--slot-context: '%s' is not a list of positive cell counts (e.g. 524288,262144 or 512k,256k)\n", v);
+                    return 2;
+                }
+                if (*e == 'k' || *e == 'K') { c *= 1024; ++e; }
+                o.slot_context.push_back((int64_t) c);
+                q = e;
+            }
+        }
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -8823,6 +8852,21 @@ int main(int argc, char** argv) {
         return n;
     };
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    // --slot-context: slot b's own cells (o.slot_context is sized to the slots below; a slot with no entry, or no
+    // --slot-context at all, has --max-context as before)
+    auto slot_cells = [&](int64_t b) -> int64_t {
+        return b >= 0 && b < (int64_t) o.slot_context.size() ? o.slot_context[(size_t) b] : (int64_t) o.max_context;
+    };
+    // a slot that reached its own end: "grow" when that is short of --max-context (the server carries the request on in a
+    // larger slot or on the solo path, from the slot's cached conversation), else "length" as before
+    // INFO slot_context=A,B,..: each slot's cells, for the server's slot choice (said only with --slot-context)
+    auto slot_context_info = [&]() -> std::string {
+        if (o.slot_context.empty()) return std::string();
+        std::string v = " slot_context=";
+        for (size_t b = 0; b < o.slot_context.size(); ++b) v += (b ? "," : "") + std::to_string((long long) o.slot_context[b]);
+        return v;
+    };
+    auto slot_end = [&](int64_t b) -> const char* { return slot_cells(b) < (int64_t) o.max_context ? "grow" : "length"; };
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
@@ -8868,6 +8912,32 @@ int main(int argc, char** argv) {
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
+    if (o.batch > 0 && !o.slot_context.empty()) {
+        // --slot-context: one entry a slot, each at most --max-context (a conversation is read on the main session and
+        // then copied into its slot, so no slot can hold more than it) and at least 8192 cells
+        if ((int) o.slot_context.size() > o.batch)
+            std::fprintf(stderr, "strata generate: WARNING: --slot-context has %d entries for %d slots; the last %d are not "
+                                 "used\n", (int) o.slot_context.size(), o.batch, (int) o.slot_context.size() - o.batch);
+        o.slot_context.resize((size_t) o.batch, (int64_t) o.max_context);
+        for (size_t b = 0; b < o.slot_context.size(); ++b) {
+            int64_t& c = o.slot_context[b];
+            if (c > (int64_t) o.max_context) {
+                std::fprintf(stderr, "strata generate: WARNING: --slot-context: slot %zu asks %lld cells, more than "
+                                     "--max-context %lld; it gets %lld\n", b, (long long) c, (long long) o.max_context,
+                             (long long) o.max_context);
+                c = o.max_context;
+            } else if (c < 8192) {
+                std::fprintf(stderr, "strata generate: WARNING: --slot-context: slot %zu asks %lld cells; a slot has at "
+                                     "least 8192\n", b, (long long) c);
+                c = std::min<int64_t>(8192, o.max_context);
+            }
+        }
+        std::string said;
+        for (size_t b = 0; b < o.slot_context.size(); ++b)
+            said += (b ? "," : "") + std::to_string((long long) o.slot_context[b]);
+        std::fprintf(stderr, "strata generate: --slot-context: slots of %s cells (the main session: %lld)\n", said.c_str(),
+                     (long long) o.max_context);
+    }
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
@@ -8912,7 +8982,14 @@ int main(int argc, char** argv) {
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
                 const uint64_t avail = (uint64_t) hm.available;
                 const uint64_t reserve = avail >= later + base ? later + base : base;
-                int ram_fit = avail > reserve ? (int) std::min<uint64_t>((avail - reserve) / slot_host, (uint64_t) o.batch) : 0;
+                // (--slot-context: a slot pins its share of the main session's K/V, which is linear in its cells)
+                int ram_fit = 0;
+                for (uint64_t used = 0; ram_fit < o.batch; ++ram_fit) {
+                    const uint64_t this_slot = (uint64_t) ((double) slot_host * (double) slot_cells(ram_fit) /
+                                                           (double) std::max<int64_t>(o.max_context, 1));
+                    if (avail <= reserve || used + this_slot > avail - reserve) break;
+                    used += this_slot;
+                }
                 if (ram_fit < o.batch && !stages.empty() && ram_fit > (int) stages.size() + 1)
                     ram_fit -= ram_fit % ((int) stages.size() + 1);
                 const double later_gib = (double) (reserve - base) / 1073741824.0;
@@ -8942,18 +9019,17 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
-            if (k == 0) bytes0 = bytes;
+            uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi), stage_bytes = 0;
             for (int b = 0; b < fit; ++b) {
+                bytes = strata::core::session_bytes(g, slot_cells(b), K, lo, hi);   // (--slot-context: its own size)
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, slot_cells(b), K, buf, *u, lo, hi) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -8966,12 +9042,18 @@ int main(int argc, char** argv) {
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
+                stage_bytes += bytes;
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
-            std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
-                         (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            if (o.slot_context.empty())
+                std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
+                             (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            else
+                std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB in all, --slot-context); "
+                                     "%.2f GiB free\n", (int) bslot_ss[k].size(), dev, (double) stage_bytes / 1073741824.0,
+                             (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
@@ -8988,12 +9070,16 @@ int main(int argc, char** argv) {
                 fit = n;
             }
             o.batch = fit;
+            if (!o.slot_context.empty()) o.slot_context.resize((size_t) fit);   // (the slots carved, in order)
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
+            uint64_t slots_vram = 0;   // (stage 0's sessions of the slots kept; --slot-context: each its own size)
+            for (int b = 0; b < o.batch; ++b)
+                slots_vram += strata::core::session_bytes(g, slot_cells(b), K, 0, multi_gpu ? split_at[0] : -1);
             std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
                                  "expert cache would otherwise hold\n", o.batch,
-                         (double) bytes0 * o.batch / 1073741824.0);
+                         (double) slots_vram / 1073741824.0);
         }
     }
 
@@ -17928,6 +18014,7 @@ int main(int argc, char** argv) {
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
+                                       slot_context_info() +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
                         loop_info_s.c_str());
@@ -19144,7 +19231,7 @@ int main(int argc, char** argv) {
                     const int share = spare / nact + (k < spare % nact ? 1 : 0);
                     const int room_cap = (int) std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
-                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                        std::max<int64_t>(0, slot_cells(b) - q.p - 2));   // (--slot-context: this slot's own cells, not the global --max-context)
                     const int max_sfx = std::min({share, room_cap, (int) q.draft.size() - 1});
 
                     // 1) Try SuffixDrafter (prompt lookup) first - up to full slot share (e.g. 15 drafts EACH for 2 sessions in wide-32!)
@@ -19160,7 +19247,7 @@ int main(int argc, char** argv) {
                     const int df2_max = strata::program::batch_groups::df2_extra_rows(
                         spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
-                        (int64_t) o.max_context - q.p - 2, df2_cap);
+                        slot_cells(b) - q.p - 2, df2_cap);
                     int df2_want = df2_max;
                     if (q.draft_ready && df2_conf > 0.0) {
                         double chain = 1.0;
@@ -19228,7 +19315,7 @@ int main(int argc, char** argv) {
                     const size_t b = (blk_next + offset) % bs.size();
                     BSlot& q = bs[b];
                     if (!q.active || b >= 64 || spare < kBlkK - mtp_rows(q)) continue;
-                    if (strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1 < kBlkK || (int64_t) o.max_context - q.p - 2 < kBlkK) continue;
+                    if (strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1 < kBlkK || slot_cells((int64_t) b) - q.p - 2 < kBlkK) continue;
                     if (!blk_sfx[b]) blk_sfx[b] = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) o.max_context + 4096);
                     strata::spec::SuffixDrafter& d = *blk_sfx[b];
                     if (blk_t0[b] != q.t0 || blk_fed[b] > q.ids.size()) { d.reset(); blk_fed[b] = 0; blk_t0[b] = q.t0; }
@@ -19394,7 +19481,7 @@ int main(int argc, char** argv) {
                 int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
                 while ((batch_mtp || blk_any) && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
-                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
+                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= slot_cells(b))
                     ++kp;
                 keep[b] = kp;
             }
@@ -19481,7 +19568,7 @@ int main(int argc, char** argv) {
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > slot_cells(b) ? slot_end(b) : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
@@ -19909,7 +19996,7 @@ int main(int argc, char** argv) {
                 if (sl.fly > 0 && (left < 0 || sl.stop || (sl.rd_ck >= 0 && p1 >= sl.rd_ck))) return 0;
                 // (cap: the rows a window may hold for this slot, its first one included)
                 auto rd_rows = [&](int cap) -> int {
-                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, (int64_t) o.max_context - p1 - 2));
+                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, (int64_t) slot_cells(b) - p1 - 2));
                     if (sl.pen_n > 0) f = std::min<int64_t>(f, left - 1);
                     if (sl.rd_ck > p1) f = std::min<int64_t>(f, sl.rd_ck - p1 - 1);
                     return (int) std::max<int64_t>(0, f);
@@ -19925,7 +20012,7 @@ int main(int argc, char** argv) {
             if (dr < 0) return -1;
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                 pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                                                          slot_cells(b) - sl.p - 2)));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
@@ -20138,7 +20225,7 @@ int main(int argc, char** argv) {
                     ++bt_rows;
                     ++pipe_rows;
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 1 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 1 > slot_cells(blk.b) ? slot_end(blk.b) : nullptr;
                     if (fin != nullptr) {
                         ends(fin);
                         continue;
@@ -20156,7 +20243,7 @@ int main(int argc, char** argv) {
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > slot_cells(blk.b) ? slot_end(blk.b) : nullptr;
                     sl.ids.push_back(G.tok[blk.f + j]);
                     if (fin != nullptr) {
                         ends(fin);
@@ -20175,7 +20262,7 @@ int main(int argc, char** argv) {
                 // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
                 // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
                 // layer's K/V; not at the context's end, where the chain's step would have no cell)
-                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
+                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= slot_cells(blk.b))) continue;
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
@@ -20316,7 +20403,7 @@ int main(int argc, char** argv) {
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > slot_cells(gi * GS + t) ? slot_end(gi * GS + t) : nullptr;
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -20497,7 +20584,7 @@ int main(int argc, char** argv) {
                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
                             const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                                 sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                                                          slot_cells(b) - sl.p - 2)));
                             for (int j = 0; j < nd; ++j) {
                                 G.rows[G.S] = b;
                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
@@ -20743,7 +20830,9 @@ int main(int argc, char** argv) {
                     if (e2 == q) { cr.ids.clear(); break; }
                     q = e2;
                 }
-                if (cr.slot >= 0 && cr.slot < (int) bs.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
+                if (cr.slot >= 0 && cr.slot < (int) bs.size() && cr.ids.size() >= 3 &&
+                    (int64_t) cr.ids.size() + 8 <= slot_cells(cr.slot))   // (--slot-context: else its own BGEN reads it)
+                    co_pending.push_back(std::move(cr));
                 continue;
             }
             if (line.rfind("BYIELD", 0) == 0) {   // for a prompt read that has ended meanwhile
@@ -21362,6 +21451,13 @@ int main(int argc, char** argv) {
             if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
+                continue;
+            }
+            // --slot-context: the prompt must fit the slot it continues in (the server picks one that does; "BGEN:"
+            // makes it try another slot if they ever disagree).  Nothing has been read yet.
+            if (admit_slot >= 0 && n > slot_cells(admit_slot) - 8) {
+                std::printf("ERR BGEN: prompt (%lld tokens) does not fit slot %d (%lld cells, --slot-context)\n",
+                            (long long) n, admit_slot, (long long) slot_cells(admit_slot));
                 continue;
             }
             if (geni || !mrope_identity) {
@@ -23607,6 +23703,7 @@ int main(int argc, char** argv) {
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                                     (int64_t) ids.size() + 8 <= slot_cells(ys) &&   // (--slot-context: the rest is read there too)
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
                     std::string ye;

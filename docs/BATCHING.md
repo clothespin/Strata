@@ -198,6 +198,34 @@ at 99 of 125.6 GiB), or setup stays at one at a time and says how much RAM each 
 engine (pinning refused at 99 GiB), 4 slots started with 8 GiB free and half the arena unpinned, and every request
 ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked either way.
 
+### Slots of different sizes (`--slot-context`, opt-in)
+
+Every slot is carved at `--max-context` unless `--slot-context A,B,..` gives each its own size, in slot order (cells;
+`512k` and `256k` are accepted; a slot with no entry gets `--max-context`, the most any slot may have, because a
+conversation is read on the main session and then copied into its slot).  A slot's VRAM and, with KV streaming, its
+pinned RAM are linear in its cells, so one long slot beside shorter ones costs what fewer full-size slots would:
+
+```
+"parallel": 3,
+"args": [ ..., "--max-context", "524288", "--slot-context", "524288,262144,262144" ]
+```
+
+The engine says the sizes in its INFO line (`slot_context=524288,262144,262144`) and the server uses them:
+
+- a request is offered only the slots that hold its prompt plus `STRATA_SLOT_FIT_HEADROOM` tokens of its reply
+  (default 16384, at most its `max_tokens`); of those, the smallest is taken first, so the long slot stays free for
+  the conversations only it can hold (what a smaller slot held is parked before it is overwritten);
+- a request that fits no free slot waits for one that it fits, as for a busy slot; one too long for every slot asks
+  only for the largest;
+- a reply that reaches the end of a slot smaller than `--max-context` ends there with `BDONE <slot> <n> grow`, and the
+  server carries the request on, from the conversation that slot holds, in a larger slot or on the solo path; the
+  client gets the whole reply.  From the largest slot it ends as `length`, as before;
+- `GET /slots` and `/metrics` give each slot's own `n_ctx`.
+
+Without `--slot-context` nothing changes.  A BGEN whose prompt does not fit its slot is refused with `ERR BGEN: ...`
+(the server then tries another slot), and a coalesced read (`BCO`) or a `BYIELD` that would not fit its slot is not
+taken.
+
 ## How the server uses the slots
 
 - **One request alone** runs on the usual solo path (verify windows with MTP drafts): the fastest single stream.

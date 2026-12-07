@@ -1129,6 +1129,13 @@ class StrataEngine:
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
+        # --slot-context (INFO slot_context=A,B,..): each slot's own cells.  None: every slot holds the whole context,
+        # as before (pick_slot then never looks at sizes).
+        self.slot_ctx = self._slot_context_info(self.batch)
+        if self.slot_ctx:
+            kib = lambda c: f"{c // 1024}K" if c % 1024 == 0 else str(c)
+            print(f"[strata] parallel: slots of {', '.join(kib(c) for c in self.slot_ctx)} tokens "
+                  f"(--slot-context; the main session holds {kib(self.max_context)})", flush=True)
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
@@ -2244,14 +2251,15 @@ class StrataEngine:
             return sum(1 for b in range(self.batch)
                        if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
 
-    def _turn_in_slot(self, prompt: list[int]) -> bool:
+    def _turn_in_slot(self, prompt: list[int], left: int | None = None) -> bool:
         """This prompt is the next turn of a conversation a free slot holds, and several conversations are going on:
         it is read in that slot (slot_read) instead of on the solo path."""
         if not self.slot_read or not self._several_chats():
             return False
         with self.slot_cv:
             agreed = {}
-            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
+            return any(not self.slot_busy[b] and self.slot_fits(b, len(prompt), left)
+                       and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
                        for b in range(self.batch))
 
     INKLING_ROUTE_MIN = 32       # a held prefix shorter than this does not decide the slot
@@ -2370,6 +2378,7 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
+        grown = 0           # --slot-context: how often this request moved on from a slot it had filled (BDONE "grow")
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -2386,7 +2395,7 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
-                    solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                    solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt, left)))
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
@@ -2423,7 +2432,7 @@ class StrataEngine:
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, left=left)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
@@ -2478,7 +2487,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, left=left)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2496,7 +2505,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, left=left) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2507,7 +2516,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, left=left) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2673,6 +2682,33 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
+                        if f[3:4] == ["grow"]:
+                            # --slot-context: the conversation filled this slot, short of the model's context.  It goes
+                            # on as a promoted request does: on the solo path when it is alone, else in a slot it fits
+                            # (pick_slot), from the conversation this slot now holds (the engine finds it there).  From the
+                            # largest slot there is nowhere larger: it ends as "length", as it would have before.
+                            ctx = getattr(self, "slot_ctx", None) or []
+                            larger = bool(ctx) and slot < len(ctx) and ctx[slot] < max(ctx)
+                            if (larger and grown < len(ctx) and not cancel.is_set() and len(out) < int(max_new)
+                                    and not (out and out[-1] in self.batch_eos_ids)):
+                                carry_leg(carry, self.last)
+                                self.slot_live[slot] = None
+                                self.slot_used[slot] = time.time()
+                                with self.slot_cv:
+                                    self.slot_busy[slot] = False
+                                    self.slot_claims.discard(slot)
+                                    self.slot_cv.notify_all()
+                                print(f"[strata] parallel: a reply filled slot {slot} ({ctx[slot]} cells) at "
+                                      f"{len(self.slot_held[slot]) + 1} tokens; it goes on in a larger one", flush=True)
+                                slot, gen0 = None, None
+                                if reused0 is None:
+                                    reused0 = (self.last or {}).get("reused")
+                                prompt, left = list(ids) + out, int(max_new) - len(out)
+                                grown += 1
+                                btrace("slot filled: on in a larger slot")
+                                break
+                            if isinstance(self.last, dict):
+                                self.last = {**self.last, "finish": "length"}
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2858,7 +2894,36 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    # --slot-context: a slot is offered to a request only when its prompt and this much of its reply (or all of max_tokens,
+    # when that is less) fit in the slot.  A reply that still reaches the slot's end is carried on in a larger slot, or on
+    # the solo path, from the slot's cached conversation (BDONE "grow"), so this only saves that move, not the reply.
+    SLOT_FIT_HEADROOM = int(os.environ.get("STRATA_SLOT_FIT_HEADROOM", "16384") or 0)
+
+    def _slot_context_info(self, batch: int) -> list[int] | None:
+        """INFO slot_context=A,B,..: one cell count a slot (None without it, or when it does not match the slots)."""
+        raw = str((getattr(self, "info", None) or {}).get("slot_context") or "")
+        if not raw or not batch:
+            return None
+        try:
+            ctx = [int(x) for x in raw.split(",") if x]
+        except ValueError:
+            return None
+        if len(ctx) != batch or min(ctx) <= 0:
+            print(f"[strata] parallel: INFO slot_context={raw} does not name {batch} slots; slot sizes ignored", flush=True)
+            return None
+        return ctx
+
+    def slot_fits(self, b: int, n_prompt: int, left: int | None = None) -> bool:
+        """Slot b holds a prompt of n_prompt tokens and the start of its reply (SLOT_FIT_HEADROOM of it, at most `left`,
+        the reply's own limit; None: the whole headroom).  A request too long for every slot asks only for the largest
+        (the engine ends it there as it would anywhere).  Always True without --slot-context."""
+        ctx = getattr(self, "slot_ctx", None)
+        if not ctx or b >= len(ctx):
+            return True
+        room = self.SLOT_FIT_HEADROOM if left is None else min(max(int(left), 0), self.SLOT_FIT_HEADROOM)
+        return ctx[b] >= min(n_prompt + 8 + room, max(ctx))
+
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, left: int | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
@@ -2869,7 +2934,7 @@ class StrataEngine:
                 sp = self.slot_prompt[b]
                 if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
                     return None
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
+        free = [b for b in self.slot_order if not self.slot_busy[b] and self.slot_fits(b, len(prompt), left)]
         if not free:
             return None
         gs = getattr(self, "slot_gs", 0)
@@ -2902,7 +2967,11 @@ class StrataEngine:
         for b in range(self.batch):
             if self.slot_busy[b]:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
+        # --slot-context: of the slots it fits, the smallest first - the larger ones stay free for the conversations only
+        # they can hold (what a smaller slot held is parked by the engine before the admission overwrites it)
+        ctx = getattr(self, "slot_ctx", None)
         return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
+                                        ctx[b] if ctx else 0,
                                         bool(self.slot_held[b]),
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
@@ -2913,14 +2982,20 @@ class StrataEngine:
         for b in range(self.batch):
             r = self.slot_live[b]
             if r is None:
-                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
+                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b]), **self._slot_ctx_field(b)})
                 continue
             ft = r.get("first_token")
             view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None,
+                         **self._slot_ctx_field(b)})
         return view
+
+    def _slot_ctx_field(self, b: int) -> dict:
+        """--slot-context: the slot's own size in /metrics' slot view (nothing without it, as before)."""
+        ctx = getattr(self, "slot_ctx", None)
+        return {"n_ctx": ctx[b]} if ctx and b < len(ctx) else {}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -8379,7 +8454,9 @@ def make_handler(svc: Service):
                     if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
                         # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
                         n_ctx = svc.reported_ctx()
-                        slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
+                        sctx = getattr(svc.engine, "slot_ctx", None) or []   # --slot-context: each slot's own
+                        slots = [{"id": s["slot"], "n_ctx": sctx[s["slot"]] if s["slot"] < len(sctx) else n_ctx,
+                                  "is_processing": s["state"] != "idle",
                                   "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
                                  for s in svc.engine.slots_view()]
                     else:
