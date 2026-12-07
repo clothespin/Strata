@@ -123,6 +123,13 @@ public:
     /// A request moves between two drafters whose rings were copied on the device (solo <-> a --parallel slot): the host side goes with it. The lineage's log is
     /// shared copy-on-write, the tag shadow and the epoch are copied (the caller copies kring_/vring_/tag_ on the device).
     void copy_log_state_from(const Dflash2Drafter& src);
+    /// --parallel hand-offs (solo <-> a slot): copy_state_from replaces this drafter's lineage, and two things were lost there.  flush_deferred replays the rows
+    /// this drafter still holds back (DEFERRED CONTEXT: a reply that ended in its slot before spare rows returned), so the lineage's log has every row the slot
+    /// committed - without it the next turn found up to a window of rows "never logged" and drafted cold.  stash_unless_continued parks this drafter's live
+    /// lineage in `into`'s stash (the solo drafter's: begin_request searches only its own) unless `next`, the state about to replace it, continues the same
+    /// conversation - a slot taken by another conversation used to drop its conversation's lineage, so that conversation came back cold.
+    bool flush_deferred(std::string& err);
+    void stash_unless_continued(Dflash2Drafter& into, const Dflash2Drafter& next);
     uint64_t ring_log_bytes() const;     ///< host bytes of the live lineage's log
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)

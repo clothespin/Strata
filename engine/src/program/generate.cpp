@@ -18937,6 +18937,9 @@ int main(int argc, char** argv) {
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
 #if defined(STRATA_HAVE_DFLASH2)
+                // (the conversation the slot held, if another one: its rows replayed and its lineage parked in the solo drafter's stash first)
+                if (!slot_df2[(size_t) b]->flush_deferred(e)) return false;
+                slot_df2[(size_t) b]->stash_unless_continued(df2, df2);
                 if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
 #endif
             } else
@@ -19023,6 +19026,9 @@ int main(int argc, char** argv) {
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
+                // the rows the slot held back go into its log first (a reply that ended in the slot), and the conversation the solo drafter held is parked
+                if (!slot_df2[(size_t) b]->flush_deferred(e)) return false;
+                df2.stash_unless_continued(df2, *slot_df2[(size_t) b]);
                 if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) return false;   // a returning solo request goes on from the slot's ring
 #endif
             } else
