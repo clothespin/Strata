@@ -4760,7 +4760,9 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
-                       "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS}}   # the same by source, where the engine says
+                       "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS},   # the same by source, where the engine says
+                       "busy_s": 0.0}   # wall seconds with at least one request in flight (_busy_tick_locked; accrued live, not at the end)
+        self._busy_at, self._busy_was = time.monotonic(), False
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5923,10 +5925,21 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
+    def _busy_tick_locked(self) -> None:
+        """The caller holds status_lock: the time since the last tick counts as busy when a request was in flight then, and
+        the state now is noted for the next tick.  Called after every change of what is in flight and at every scrape, so
+        strata:busy_seconds_total grows while requests run (the token and decode-time totals grow only as requests end)."""
+        now = time.monotonic()
+        if self._busy_was:
+            self.totals["busy_s"] += now - self._busy_at
+        self._busy_at = now
+        self._busy_was = bool(self.live_reqs) or bool(self.status.get("busy"))
+
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
         with self.status_lock:
+            self._busy_tick_locked()
             s, t = dict(self.status), dict(self.totals)
             running = len(self.live_reqs) or int(bool(s.get("busy")))
             prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
@@ -5952,6 +5965,8 @@ class Service:
             ("llamacpp:requests_processing", "gauge", "Requests running", running),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
             ("strata:requests_total", "counter", "Requests finished", t["requests"]),
+            ("strata:busy_seconds_total", "counter", "Wall time with at least one request in flight (reading or generating), accrued live",
+             round(t.get("busy_s", 0.0), 3)),
             ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
             ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
             ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
@@ -6778,6 +6793,7 @@ class Service:
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
+                        self._busy_tick_locked()
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
@@ -7254,6 +7270,7 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                        self._busy_tick_locked()
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
