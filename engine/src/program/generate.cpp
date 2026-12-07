@@ -1366,7 +1366,7 @@ void usage() {
                  "                       factor, else 1 = off)\n"
                  "  --rope-freq-base N   the raw ggml knobs: the frequency base (0 = the model's 1e7) and\n"
                  "  --rope-freq-scale F  the angle shrink (0 = 1/--rope-scale)\n"
-                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = 262144)\n"
+                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = the model file's: rope.scaling.original_context_length, else context_length, else 262144)\n"
                  "  --yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F\n"
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
@@ -6268,6 +6268,11 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // Without that key the model was trained over its own context_length (llama.cpp's n_ctx_orig_yarn
+                // = n_ctx_train): Qwen4-35B-A3B ships 1048576 and no scaling keys, and the built-in 262144 (Flash-Next's
+                // window) made every --max-context above 256K warn that the model "never saw" those positions.
+                if (gguf_rope_orig_ctx < 1)
+                    if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_rope_orig_ctx = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
