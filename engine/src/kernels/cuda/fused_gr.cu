@@ -3910,25 +3910,6 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
 #endif
 }
 
-#if defined(STRATA_Q4_OPT)
-static bool hc_q8_sm120_q4_opt() {
-#if defined(__HIPCC__)
-    return false;
-#else
-    if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
-    if (!strata::core::q4_opt_enabled()) return false;
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_Q4");
-        return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
-    if (env == 0) return false;
-    // REVIEW-NV B2b: the q4 down kernel (gr_down_q8_q4_kernel) and its 4-CTA cluster up read round differently from the released
-    // gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, so they are opt-in on every card (STRATA_HC_Q8_Q4=1, or STRATA_HC_Q8_FAST=1|2 for the
-    // cluster variant) until a KL run against the current default and the owner's yes.  Unset: the released HC-Q8 read, also on sm_120.
-    return env > 0;
-#endif
-}
-
 // dec2 (T1-5 focus, STRATA_HC_SMALL): gr_up_q8_tc_kernel with every global read the block makes issued at its start, together
 // with the weight loads - the down step's partials (each warp's T rows of 8, into registers), the sums of squares and the
 // epilogue's R / w_norm / bo_prev / inj_prev - instead of after the first and second barriers: one memory latency where
@@ -4108,6 +4089,25 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_pf_kernel(GrMulti m, cons
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
 #else
     (void) m; (void) part; (void) ssg;
+#endif
+}
+
+#if defined(STRATA_Q4_OPT)
+static bool hc_q8_sm120_q4_opt() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+    if (!strata::core::q4_opt_enabled()) return false;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HC_Q8_Q4");
+        return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env == 0) return false;
+    // REVIEW-NV B2b: the q4 down kernel (gr_down_q8_q4_kernel) and its 4-CTA cluster up read round differently from the released
+    // gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, so they are opt-in on every card (STRATA_HC_Q8_Q4=1, or STRATA_HC_Q8_FAST=1|2 for the
+    // cluster variant) until a KL run against the current default and the owner's yes.  Unset: the released HC-Q8 read, also on sm_120.
+    return env > 0;
 #endif
 }
 
