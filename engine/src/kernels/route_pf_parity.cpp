@@ -18,6 +18,12 @@
 
 namespace k = strata::kernels;
 
+// The helpers below call route_and_plan_256x8, which verify_kernels.hpp declares under
+// #ifdef STRATA_Q4_OPT (the q4_lite shape only).  main() already skips a build without the
+// macro, but these come out with it too: a flash_next build has no declaration to compile them
+// against.  route_plan16_parity.cpp and router_fuse_parity.cpp keep their calls inside main(),
+// where one guard covers them; here the work sits in helpers, so the helpers go as well.
+#if defined(STRATA_Q4_OPT)
 namespace {
 
 void ck(cudaError_t e) {
@@ -141,8 +147,10 @@ std::vector<char> slurp(const std::string& p) {
 }
 
 }  // namespace
+#endif  // STRATA_Q4_OPT
 
-int main(int argc, char** argv) {
+// argc and argv go unused on a build without the macro, where the skip below returns at once.
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #if !defined(STRATA_Q4_OPT)
     std::puts("route_pf_parity: skip (not a q4_lite build)");
     return 0;
