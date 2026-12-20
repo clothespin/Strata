@@ -110,6 +110,21 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertIn("candidate_selector.successor_codebook", names)
         self.assertEqual(len(data), size)
 
+    def test_a_source_name_is_recorded(self):
+        out = self.dir / "source.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(out), say=lambda *_: None,
+                 source="RadixArk/Qwen4-35B-A3B-Dflash2")
+        data = out.read_bytes()
+        index_len = struct.unpack("<I", data[8:12])[0]
+        index = data[12:12 + index_len].decode()
+        self.assertIn("cfg source RadixArk/Qwen4-35B-A3B-Dflash2", index)
+        self.assertNotIn("incoai/Qwen3.8-Flash-Next-DFlash2", index)
+        default = self.dir / "default.pack"
+        self.pack(default)
+        data = default.read_bytes()
+        index_len = struct.unpack("<I", data[8:12])[0]
+        self.assertIn("cfg source incoai/Qwen3.8-Flash-Next-DFlash2_a22a1744", data[12:12 + index_len].decode())
+
     def test_a_matrix_is_ggml_q8_0_of_the_widened_values(self):
         out = self.dir / "q8.pack"
         self.pack(out)
