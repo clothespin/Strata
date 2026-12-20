@@ -6991,7 +6991,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     const int32_t* STRATA_PDL_RESTRICT cold_idx = cold_idx_;
     using F = Fmt<TD>;
-    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 20 || TD == 23)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
 #if STRATA_IQ_W32
@@ -7322,7 +7322,7 @@ bool gu_nt512() {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) ? 2 : 1;
+        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) || (major == 8 && minor == 6) ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
@@ -8467,6 +8467,38 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     return cudaGetLastError() == cudaSuccess;
 }
 
+// tile 6 (i8t_ampere.cuh): STRATA_I8_MMA (1 on, 0 off, unset: the default below) and the device's compute capability (8.0+), per device
+int i8t_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_I8_MMA");
+        return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0;
+    }();
+    return m;
+}
+// per device: 0 unknown, 1 sm_80+ other than sm_86, 2 sm_86, 3 below sm_80
+int i8t_cc_kind() {
+#if defined(__HIPCC__)
+    return 3;
+#else
+    static int per[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 3; }
+    if (per[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        per[dev] = strata::cc_major_of(major) < 8 ? 3 : (major == 8 && minor == 6) ? 2 : 1;
+        cudaGetLastError();
+    }
+    return per[dev];
+#endif
+}
+bool i8t_on() { return i8t_cc_kind() != 3; }
+// tile 6 is gated to its measured configuration (i8_expert_rule.hpp, i8t_allowed: sm_86, IQ4_XS / Q4_K, 2048 x 512, the q4_lite build with STRATA_Q4_OPT on)
+bool i8t_allowed(const NativeExpertLayout& L) {
+    return strata::kernels::i8t_allowed(i8t_cc_kind() == 2, L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
+}
+
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
@@ -8501,7 +8533,25 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     if (tm == 5 && !h_ok) tm = 4;
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    // tile 6: the sm_80+ int8 tensor-core form (i8t_ampere.cuh; bit-identical output), in its measured configuration only (i8t_allowed), default and switches
+    // alike: there from kI8tMinAvg entries an expert, STRATA_I8_TM=6 forces it, STRATA_I8_MMA=0 never.  Elsewhere the stock tile (one log line if a switch asked).
+#if defined(__HIPCC__)
+    const bool t_ok = false;
+#else
+    const bool t_ok = i8t_on() && i8t_type(L.gu_type) && (i8t_type(L.d_type) || !strata::kernels::i8t_down_takes(L.gu_type, L.d_type)) && L.n_ff % 32 == 0 &&
+                      L.n_embd % 64 == 0;
+#endif
+    const bool t_allowed = t_ok && i8t_allowed(L);
+    const bool t_takes = strata::kernels::i8t_takes(t_allowed, i8t_mode(), tm_set ? tm : 0, avg);
+    if ((tm == 6 || i8t_mode() == 1) && !t_allowed) {   // a switch asked for tile 6 outside its measured configuration: the stock tile, said once
+        static std::atomic<bool> said_no{false};
+        if (!said_no.exchange(true))
+            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, IQ4_XS / Q4_K or Q4_K / Q4_K or Q4_K / Q6_K experts at 2048 x 512, the q4_lite build with "
+                                 "STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
+    }
+    if (tm == 6 && !t_takes) tm = 4;
+    if (!tm_set && t_takes) tm = 6;
+    if (tm != 5 && tm != 6) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -8512,7 +8562,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t == 8 || t == 5 || t == 6 ? 4 : t - 1;
         return t;
     };
     const int stock_tile = fitting_tile(gg);
@@ -8528,7 +8578,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
+    if (tm == 6) {   // once per process: the log names the form (the gates read it)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the sm_80+ int8 tensor-core form (tile 6; bit-identical to the dp4a tiles; STRATA_I8_MMA=0 turns it off)\n");
+    }
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -8548,6 +8602,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
+#if !defined(__HIPCC__)
+    if (tm == 6 && !strata::kernels::i8t_down_takes(L.gu_type, L.d_type)) tm = 4;   // a down format without a tile-6 form: the stock tile 4 (the same 64-entry tile table)
+#endif
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
@@ -8652,7 +8709,8 @@ static bool native_expert_sh9_base_enabled(int env_tri) {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);   // a #8211 part: opt-in, strata/core/nv8211.hpp
+                        (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ||
+                        (maj == 8 && mnr == 6);   // #8211 sm_120 SKUs (opt-in, strata/core/nv8211.hpp) + sm_86 (RTX 3090)
         (void) cudaGetLastError();
         cur = ok ? 2 : 1;
         per_dev[dev].store(cur, std::memory_order_release);
@@ -8731,9 +8789,13 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #endif
         case 42: launch_pdl(native_gu_fused_sh9_kernel<42>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 18: launch_pdl(native_gu_fused_iq_sh9_kernel<18, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 20: launch_pdl(native_gu_fused_sh9_kernel<20>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 16: launch_pdl(native_gu_fused_sh9_kernel<16>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 17: launch_pdl(native_gu_fused_sh9_kernel<17>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 21: launch_pdl(native_gu_fused_iq_sh9_kernel<21, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 22: launch_pdl(native_gu_fused_iq_sh9_kernel<22, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 23: launch_pdl(native_gu_fused_iq_sh9_kernel<23, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 29: launch_pdl(native_gu_fused_sh9_kernel<29>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         default: return false;
     }
     const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (cap_groups + 1));
@@ -8749,9 +8811,13 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #endif
         case 42: launch_pdl(native_down_lds_sh9_kernel<42>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 18: launch_pdl(native_down_lds_iq_sh9_kernel<18, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 20: launch_pdl(native_down_lds_sh9_kernel<20>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 16: launch_pdl(native_down_lds_sh9_kernel<16>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 17: launch_pdl(native_down_lds_sh9_kernel<17>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 21: launch_pdl(native_down_lds_iq_sh9_kernel<21, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 22: launch_pdl(native_down_lds_iq_sh9_kernel<22, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 23: launch_pdl(native_down_lds_iq_sh9_kernel<23, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 29: launch_pdl(native_down_lds_sh9_kernel<29>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         default: return false;
     }
     strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
@@ -9303,7 +9369,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr)
-        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
+        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13) || L.gu_type == 20 || L.gu_type == 23
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
@@ -9323,6 +9389,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512_COLD(14); break;
 #endif
+                case 20: native_gu_fused_kernel<20, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 23: STRATA_GU_FUSED_PDL_256_COLD_S16(23); break;
                 case 42: STRATA_GU_FUSED_PDL_256_COLD_S16(42); break;
                 default: break;
@@ -9341,6 +9408,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
 #endif
+                case 20: native_gu_fused_kernel<20, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 23: native_gu_fused_kernel<23, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 default: break;
             }
         } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
@@ -9664,7 +9733,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef STRATA_DOWN_LDS_PDL_512_COLD
         } else
 #endif
-        if (gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13
+        if (gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 20 || L.d_type == 23
 #ifdef STRATA_Q6K_EXPERTS
                                                || L.d_type == 14
 #endif
@@ -9676,6 +9745,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_DOWN_LDS_PDL_512(14); break;
 #endif
+                case 20: native_down_lds_kernel<20, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 23: native_down_lds_kernel<23, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 default: break;
             }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)

@@ -13706,6 +13706,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_SPLIT_WIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1401,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "kernels",
+   "note": "0 = a verify window's GDN outputs (2+ rows, up to kVerifyMaxT) on the loop kernel again instead of the S25 split step (default on with q4_lite on sm_86; commits keep the batched commit); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC",
    "backends": [
     "cuda-hip"
@@ -61861,7 +61894,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "[auto] documented for users (docs/DETAILS.md:1144)",
+   "note": "[auto] documented for users (docs/DETAILS.md:1144); unset on sm_86 q4_lite: the copies are issued inline where the prompt plan mixes fused and other layers (UD-IQ3_XXS, Q4_K_M), the issuer thread elsewhere; 1 / 0 picks either way; bitwise",
    "retire_after": "",
    "retired_in": ""
   },
@@ -81808,6 +81841,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SERVE_KV_LEND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8195,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": 1,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-05",
+   "status": "rollback",
+   "owner": "program",
+   "note": "0 = serve's prompt reads borrow expert-cache slots again instead of a mapping of the K/V cells past the request (default on where STRATA_PREFILL_KV_LEND applies, serve without --batch); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SERVE_STOP_BOUND",
    "backends": [
     "cuda-hip"
@@ -84717,6 +84783,34 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] on unless set to 0 (src/program/generate.cpp:4077)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPLIT_BALANCE_PCT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 7563,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
