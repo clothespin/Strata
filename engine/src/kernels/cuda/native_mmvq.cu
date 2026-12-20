@@ -31,6 +31,7 @@
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/kernels/q8_tc_exact_v2_contract.hpp"
+#include "w2_3090.cuh"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include <atomic>
 #include "strata/kernels/dp4a.hpp"
@@ -1804,6 +1805,115 @@ bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, in
 
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
+#if !defined(__HIPCC__)
+// Bitwise-exact hoisted multi-row Q8_0 kernel (sm_80+, NCOLS = 3..8):
+// Loads each column's Q8_1 activation pair (xu0, xu1, xd) once per k-block and hoists all ROWS weight loads together
+// before the dp4a loop, hiding DRAM latency and eliminating redundant L1 activation loads across rows while preserving
+// the exact per-(row, col) arithmetic, cross-warp partial order, and warp_sum butterfly of native_mmvq_multi_kernel.
+// STRATA_Q8_HOIST=0 turns it off for A/B.
+template<int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP)
+__global__ void q8_0_hoisted_rows_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int bpr = n_in / 32;
+    const int kqs = 2 * (tid % 4);
+    float tmp[NCOLS][ROWS] = {};
+    for (int kbx = tid / 4; kbx < bpr; kbx += 32) {
+        int xu0[NCOLS], xu1[NCOLS];
+        float xd[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * bpr + kbx;
+            const int* qp = reinterpret_cast<const int*>(xb->qs) + kqs;
+            xu0[j] = qp[0];
+            xu1[j] = qp[1];
+            xd[j] = __low2float(xb->ds);
+        }
+        int wv0[ROWS], wv1[ROWS];
+        float wd[ROWS];
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const Q80Block* wb = w + std::size_t(row0 + i) * bpr + kbx;
+                wv0[i] = load_int_b2(wb->qs, kqs);
+                wv1[i] = load_int_b2(wb->qs, kqs + 1);
+                wd[i] = __half2float(wb->d);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    int s = STRATA_DP4A(wv0[i], xu0[j], 0);
+                    s = STRATA_DP4A(wv1[i], xu1[j], s);
+                    tmp[j][i] += wd[i] * xd[j] * float(s);
+                }
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+bool q8_hoist_ok() {
+    static const bool env_on = [] { const char* v = std::getenv("STRATA_Q8_HOIST"); return v == nullptr || v[0] != '0'; }();
+    if (!env_on) return false;
+    static int ok[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (ok[dev] == 0) {
+        int maj = 0;
+        ok[dev] = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) ? 1 : -1;
+        (void) cudaGetLastError();
+    }
+    return ok[dev] > 0;
+}
+
+template<typename F, int NCOLS>
+bool q8_hoist_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>> || NCOLS < 3) {
+        (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) s;
+        return false;
+    } else {
+        if (!g_multi_exact || !q8_hoist_ok() || n_in < 32 || (n_in & 31) != 0) return false;
+        const dim3 threads(WARP, WARPS);
+        if (n_out >= 8192) {
+            if constexpr (NCOLS >= 5) {
+                q8_0_hoisted_rows_kernel<NCOLS, 4><<<unsigned((std::size_t(n_out) + 3) / 4), threads, 0, s>>>(w, x, y, n_in, n_out);
+            } else {
+                q8_0_hoisted_rows_kernel<NCOLS, 2><<<unsigned((std::size_t(n_out) + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            }
+            return true;
+        }
+        if (n_out < 2048 || n_in < 1024) {
+            q8_0_hoisted_rows_kernel<NCOLS, 2><<<unsigned((std::size_t(n_out) + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            return true;
+        }
+        return false;
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     if constexpr (!B6X<F>::ok) {
@@ -1847,7 +1957,11 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // Taken for 2..4 columns, n_in a multiple of 1024 (2..8 x 1024) and an even n_out, not with STRATA_TSUM (another
 // reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70, sm_75, and
 // sm_86 (q4_lite) only (an empty kernel elsewhere, never launched).
-// PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as native_mmvq_pair's kernel.
+//
+// sm_86 (RTX 3090) with the Qwen4 path (q4_opt_enabled) takes it by default (STRATA_Q8_V70=0 turns it off): the Qwen4-35B-A3B
+// UD-IQ4_XS Q8_0 projections at 2-4 columns run 0.3-3.2 us a call faster (attn_q 2048 -> 8192 T4 26.3 -> 23.1 us, shexp
+// 2048 -> 512 T4 5.3 -> 4.0), MTP decode +1.1-1.3%.  PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as
+// native_mmvq_pair's kernel (each row's sums are its own, so a row's bits do not depend on the pairing or rows a block).
 template<typename F, int NCOLS, int NIT, bool PAIR = false>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q81Block* __restrict__ x, float* __restrict__ y_,
@@ -1912,10 +2026,11 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
 }
 int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
 bool q8_v70_on() {
-    // STRATA_Q8_V70=1 (opt-in): Volta (sm_70), and sm_86 with the Qwen4 path (the measured configuration)
-    static const bool env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v != nullptr && std::atoi(v) != 0; }();
-    if (g_q8v_force == 0 || (g_q8v_force < 0 && !env)) return false;
-    static std::atomic<int> cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 sm_70, 3 sm_86
+    // STRATA_Q8_V70 unset: sm_86 with the Qwen4 path takes it (the measured configuration); =0: off everywhere;
+    // =1: Volta (sm_70 / sm_75) opt-in as well (sm_86 keeps its rule: a switch never widens the measured configuration)
+    static const int env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0; }();
+    if (g_q8v_force == 0 || (g_q8v_force < 0 && env == 0)) return false;
+    static std::atomic<int> cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 Volta, 3 sm_86
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
     int c = cap[dev].load(std::memory_order_relaxed);
@@ -1935,11 +2050,13 @@ bool q8_v70_on() {
             }
         }
         cap[dev].store(c, std::memory_order_relaxed);   // once, with the final answer
-        if (c == 2 && env) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
+        if (c == 2 && env == 1) std::fprintf(stderr, "strata: STRATA_Q8_V70=1: the unrolled Q8_0 GEMV for 2-4 columns on CUDA%d "
                                                 "(bitwise the default kernel)\n", dev);
     }
     if (c == 1) return false;
-    return g_q8v_force == 1 || c == 2 || strata::core::q4_opt_enabled();   // the tests; Volta; sm_86
+    if (g_q8v_force == 1) return true;                   // the tests
+    if (c == 2) return env == 1;                         // Volta: opt-in with STRATA_Q8_V70=1
+    return strata::core::q4_opt_enabled();               // sm_86 (unset or =1): the measured rule, the Qwen4 path only
 }
 template<typename F, int NCOLS>
 bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1964,24 +2081,96 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         return true;
     }
 }
-// native_mmvq_pair's form: two Q8_0 matrices of one shape on one input (n_in 2048, the Qwen4-35B-A3B width, 2-4 columns)
+// native_mmvq_pair's form: two Q8_0 matrices of one shape on one input (n_in 2048 or 4096, the Qwen4-35B-A3B widths, 2-4 columns)
 template<int NCOLS>
 bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
                         cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     // sm_86 only: Volta's STRATA_Q8_V70=1 opt-in keeps the pair call on q8_0_pair_launch, as before the pair form
-    if (s26_tsum_on() || n_out % 2 != 0 || n_in != 2048 || !q8_v70_on() || dev_class() != 2) return false;
+    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on() || dev_class() != 2) return false;
     const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
-    q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+    if (n_in == 2048) q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+    else q8_v70_kernel<F, NCOLS, 4, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     return true;
 }
 #endif
+#if !defined(__HIPCC__)
+template<int NC, int R>
+__global__ void __maxnreg__(64) w2_q80_2048(
+        const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+        float* __restrict__ y, int nout) {
+    using F = SmallTraits<Q80Block, 8>;
+    constexpr int NB = 64, P = s26ts::pow2_ceil(NC);
+    constexpr int V = R * NB * sizeof(Q80Block) / 16;
+    static_assert(NB * sizeof(Q80Block) == 2176 && (R == 1 || R == 2));
+    __shared__ uint4 buf[4][V];
+
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = (4 * int(blockIdx.x) + warp) * R;
+    w2_stage(buf[warp], reinterpret_cast<const uint4*>(w + size_t(row) * NB), lane);
+    const auto* wr = reinterpret_cast<const Q80Block*>(buf[warp]);
+    const int iq = 2 * (lane & 3);
+    float total[R][P] = {};
+
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        int b = 8 * v + (lane >> 2);
+        typename F::W wa[R], wb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wa[r] = F::load(wr + r * NB + b, iq);
+            wb[r] = F::load(wr + r * NB + b + 32, iq);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81Block* xa = x + c * NB + b;
+            const Q81Block* xb = xa + 32;
+            const int* qa = reinterpret_cast<const int*>(xa->qs) + iq;
+            const int* qb = reinterpret_cast<const int*>(xb->qs) + iq;
+            const int a0 = qa[0], a1 = qa[1], b0 = qb[0], b1 = qb[1];
+            const float da = __low2float(xa->ds), db = __low2float(xb->ds);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int sa = STRATA_DP4A(wa[r].v[1], a1, STRATA_DP4A(wa[r].v[0], a0, 0));
+                int sb = STRATA_DP4A(wb[r].v[1], b1, STRATA_DP4A(wb[r].v[0], b0, 0));
+                float part = 0.0f;
+                part += wa[r].d0 * da * float(sa);
+                part += wb[r].d0 * db * float(sb);
+                total[r][c] = v == 0 ? part : __fadd_rn(total[r][c], part);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float value = s26ts::tsum<P>(total[r], lane);
+        int c = s26ts::tsum_token<P>(lane);
+        if (c < NC && lane == s26ts::tsum_lane<P>(c))
+            y[size_t(c) * nout + row + r] = value;
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 2 && NCOLS <= 8) {
+        if (g_multi_exact && n_in == 2048 &&
+            (n_out == 2048 || n_out == 4096 || n_out == 8192) &&
+            (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+            (w2_3090_mask() & 8u)) {
+            if (n_out == 2048)
+                w2_q80_2048<NCOLS, 1><<<unsigned(n_out / 4), 128, 0, s>>>(w, x, y, n_out);
+            else
+                w2_q80_2048<NCOLS, 2><<<unsigned(n_out / 8), 128, 0, s>>>(w, x, y, n_out);
+            return;
+        }
+    }
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
+    if (q8_hoist_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_HOIST
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70
 #endif
     if (!g_multi_exact) {
@@ -3521,7 +3710,7 @@ int il_pf_env() {
 }
 int il_pf_table(int type, int ncols, int n_out);   // per-arch table below: pf << 4 | rows, 0 = today's kernel and table
 bool il_pf_default_on(int type, int ncols);
-int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (STRATA_MMVQ_IL_86Q=1)
+int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (default with the Qwen4 path; STRATA_MMVQ_IL_86Q=0 off)
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that variant
 // for every type and shape; unset takes the card's default table where enabled), and with the table its rows a warp
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
@@ -3542,9 +3731,73 @@ int il_pf_for(int type, int ncols, int n_out, int* rows) {
     return t >> 4;
 }
 // one (type, columns, rows) launch: today's kernel, or the variant il_pf_for names for a type that has them
+#if !defined(__HIPCC__)
+template<class I, int NC>
+__global__ void __maxnreg__(80) w2_il_2048(
+        const typename I::F::Block* __restrict__ w, const int* xq,
+        const float* xd, float* __restrict__ y, int nout) {
+    using F = typename I::F;
+    using B = typename F::Block;
+    constexpr int NB = 2048 / F::DIV, SUB = 32 / F::T;
+    constexpr int P = s26ts::pow2_ceil(NC), NW = F::T == 32 ? 8 : 4;
+    static_assert(NB % (4 * SUB) == 0 && NB * sizeof(B) % 16 == 0);
+    constexpr int V = NB * sizeof(B) / 16;
+    __shared__ uint4 buf[NW][V];
+
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = NW * int(blockIdx.x) + warp;
+    if (row >= nout) return;
+    w2_stage(buf[warp], reinterpret_cast<const uint4*>(w + size_t(row) * NB), lane);
+
+    const B* wr = reinterpret_cast<const B*>(buf[warp]);
+    const auto x = q8_1_cols<NC, I::PM>(xq, xd, 64);
+    const int iq = F::kqs(lane);
+    float sum[P] = {};
+
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        float part[NC] = {};
+#pragma unroll
+        for (int j = 0; j < NB / (4 * SUB); ++j) {
+            int b = (4 * j + v) * SUB + lane / F::T;
+            auto weight = F::load(wr + b, iq);
+            float out[NC];
+            I::template apply<NC>(weight, x, b * F::KBY, iq, out);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) part[c] += out[c];
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            sum[c] = v == 0 ? part[c] : __fadd_rn(sum[c], part[c]);
+    }
+
+    float value = s26ts::tsum<P>(sum, lane);
+    int c = s26ts::tsum_token<P>(lane);
+    if (c < NC && lane == s26ts::tsum_lane<P>(c))
+        y[size_t(c) * nout + row] = value;
+}
+#endif
+
 template <typename I, int NC, int R, int NOUT = NC>
 void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
                    cudaStream_t s, int pf) {
+#if !defined(__HIPCC__)
+    if constexpr (NOUT == NC &&
+                  (std::is_same_v<I, IlQ5K> || std::is_same_v<I, IlQ6K>)) {
+        constexpr bool q6 = std::is_same_v<I, IlQ6K>;
+        constexpr int nw = q6 ? 8 : 4;
+        const bool shape = q6 ? (n_out == 248320 && NC >= 5)
+                              : (n_out == 4096 || n_out == 8192);
+        if (pf == 0 && n_in == 2048 && shape &&
+            (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+            (w2_3090_mask() & 1u)) {
+            w2_il_2048<I, NC><<<unsigned((n_out + nw - 1) / nw), nw * 32, 0, s>>>(
+                w, xq, xd, y, n_out);
+            return;
+        }
+    }
+#endif
+
     if constexpr (I::HAS_PF && NOUT == NC) {
         switch (pf) {
         case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
@@ -6429,6 +6682,15 @@ constexpr IlRows kIlRows_86[] = {
     {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
     {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K (two runs; 2560x10240 at 4 columns 120 -> 70 us)
 };
+// RTX 3090 / RTX A6000 class (sm_86 with 80+ SMs, il_cc key 861): read off mmvq_il_parity --bench --emit-table on an
+// RTX 3090 (82 SMs), the same 3% rule; bitwise equal to native_mmvq.  STRATA_MMVQ_IL_861=0 falls back to kIlRows_86.
+constexpr IlRows kIlRows_861[] = {
+    {23, {{0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {1, 2, 2, 4, 4}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 0, 0, 4, 4}, {0, 2, 4, 4, 4}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 2, 2}, {0, 0, 1, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 2, 4, 2}, {0, 4, 1, 2, 2}}},   // Q3_K
+};
 #ifdef STRATA_RTX30_CUDA
 // STRATA_RTX30_Q4=1 on sm_86 (cc key 861): measured on RTX 3090 Ti (GA102, 84 SMs) by
 // mmvq_il_parity --bench --emit-table --pf 0,3,4 (0-ULP bitwise equal to native_mmvq, every T 1..8).
@@ -6601,12 +6863,20 @@ constexpr IlRows58 kIlRows58_89[] = {   // Ada RTX 4070 (sm_89): mmvq_il_parity 
     {14, {{0, 2, 1, 4, 4}, {0, 2, 4, 2, 2}, {2, 2, 4, 2, 2}, {0, 1, 1, 4, 4}}},   // Q6_K
     {11, {{2, 4, 2, 2, 4}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 4, 2, 4, 2}}},   // Q3_K
 };
+constexpr IlRows58 kIlRows58_861[] = {   // RTX 3090 (sm_86, 82 SMs); rows 4 runs as 2 at 5+ cols
+    {23, {{0, 4, 4, 2, 4}, {0, 4, 4, 4, 2}, {0, 2, 4, 4, 2}, {1, 4, 2, 4, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 4, 4}, {0, 0, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 4, 4, 4}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 2}, {0, 4, 4, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 4, 4, 2, 2}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 4, 2, 2}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 4}, {0, 4, 4, 4, 1}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {89, kIlRows58_89, sizeof(kIlRows58_89) / sizeof(IlRows58)},
+    {861, kIlRows58_861, sizeof(kIlRows58_861) / sizeof(IlRows58)},     // an 8.6 card with 80+ SMs (il_cc)
 #ifdef STRATA_RTX30_CUDA
-    {861, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},   // sm_86 under STRATA_RTX30_Q4=1
+    {861, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},   // sm_86 under STRATA_RTX30_Q4=1 (last match wins)
 #endif  // STRATA_RTX30_CUDA
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
@@ -6645,9 +6915,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
-#ifdef STRATA_RTX30_CUDA
-    {861, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},   // sm_86 under STRATA_RTX30_Q4=1
-#endif  // STRATA_RTX30_CUDA
+    {861, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},   // sm_86 with 80+ SMs (il_cc)
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
 };
 bool il_env_on(const char* name) {
@@ -6672,8 +6940,9 @@ constexpr IlArch kIlArch[] = {
     {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
     {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},   // sm_80: measured on a CMP 170HX
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
+    {861, kIlRows_861, sizeof(kIlRows_861) / sizeof(IlRows)},   // RTX 3090 / A6000 class (sm_86, 80+ SMs)
 #ifdef STRATA_RTX30_CUDA
-    {861, kIlRows_86_rtx30, sizeof(kIlRows_86_rtx30) / sizeof(IlRows)},   // STRATA_RTX30_Q4=1 on sm_86 (RTX 3090 Ti measured)
+    {861, kIlRows_86_rtx30, sizeof(kIlRows_86_rtx30) / sizeof(IlRows)},   // STRATA_RTX30_Q4=1 on sm_86 (RTX 3090 Ti measured; last match wins)
 #endif  // STRATA_RTX30_CUDA
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
@@ -6775,6 +7044,9 @@ int il_cc() {
             strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true))
             cc[dev] = 861;
 #endif  // STRATA_RTX30_CUDA
+        if (cc[dev] == 86 && il_env_on("STRATA_MMVQ_IL_861") &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
+            cc[dev] = 861;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
         // STRATA_MMVQ_IL_121=0 / STRATA_SM121_PERF=0 / STRATA_DEFAULTS=026: GB10 falls back to the shared table
@@ -6826,12 +7098,13 @@ int il_pf_table(int type, int ncols, int n_out) {
     }
     return 0;
 }
-// sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS shapes, STRATA_MMVQ_IL_86Q=1 (opt-in; a STRATA_MMVQ_IL_PF or
-// STRATA_MMVQ_IL_ROWS that is set and STRATA_MMVQ_IL_WIDE=0 win): the dense Q5_K ones (attn_gate 2048 -> 4096, class 2; attn_qkv
+// sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS shapes, default with the Qwen4 path (STRATA_MMVQ_IL_86Q=0 turns them
+// off; a STRATA_MMVQ_IL_PF or STRATA_MMVQ_IL_ROWS that is set and STRATA_MMVQ_IL_WIDE=0 win): the dense Q5_K ones (attn_gate 2048 -> 4096, class 2; attn_qkv
 // 2048 -> 8192, class 3), back-to-back calls, median of 3 passes, every variant x rows 1/2/4 checked bitwise against today's:
 //   2 columns: variant 4 (pf 0, 5 loads, exact) qkv 19.5 -> 17.0 us, gate 10.6 -> 9.8
 //   3 columns: today's kernel (no variant or rows count beat it)
 //   4 columns: variant 6 (pf 0, 4 loads)          qkv 22.2 -> 20.4 us, gate 13.6 -> 12.3
+// Only with the Qwen4 path on (q4_opt_enabled) and STRATA_MMVQ_IL_PF unset; STRATA_MMVQ_IL_PF=0 is today's kernel again.
 // and the verify LM head (Q6_K 2048 -> 248320, class 4), one call each, median of 3: variant 3 at 2 rows a warp,
 //   2 columns 555 -> 483 us (today: b6_mmvq_rows, STRATA_B6_MMVQ_ROWS=1), 3 columns 534 -> 490, 4 columns 561 -> 511
 // (b6 is bitwise the default exact layout, the interleaved kernels bitwise native_mmvq: the same bits throughout)
@@ -6841,7 +7114,7 @@ constexpr IlPf kIlPf_86_q4[] = {
 };
 // 5..8 columns (MTP windows of 5+, lookup windows, and the batch server's windows of 5..8 slots; without these cells
 // native_mmvq_il declines past 4 columns unless STRATA_MMVQ_IL_WIDE, and the call runs b6_mmvq_rows): today's kernel
-// (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
+// (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  Home RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
 //   Q5_K 2048 -> 4096  T5 14.9 -> 13.6 us, T6 18.2 -> 16.3, T7 19.8 -> 17.1, T8 24.0 -> 18.8
 //   Q5_K 2048 -> 8192  T5 27.1 -> 23.3,    T6 32.9 -> 28.1, T7 35.9 -> 29.5, T8 44.6 -> 31.8
 //   Q6_K head 248320   T5 987 -> 789,      T6 1145 -> 842,  T7 1240 -> 913,  T8 1475 -> 1021
@@ -6853,9 +7126,10 @@ constexpr IlPf58 kIlPf58_86_q4[] = {
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 int il_pf_86_q4(int type, int ncols, int n_out) {
     if (!strata::core::q4_opt_enabled()) return 0;
-    static const bool env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_86Q"); return v != nullptr && std::atoi(v) != 0; }();
+    // STRATA_MMVQ_IL_86Q unset: the measured default with the Qwen4 path; =0: off; =1: on (the same)
+    static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_86Q"); return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0; }();
     static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
-    if (!env || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || il_cc() != 86) return 0;
+    if (env == 0 || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || il_cc() != 86) return 0;
     for (const IlEnvRow& e : il_env_rows())   // a STRATA_MMVQ_IL_ROWS cell wins
         if (e.type == type && e.ncols == ncols) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;

@@ -24,6 +24,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
+#include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -399,6 +400,14 @@ private:
     bool hnorm_stream_ = false;
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
+    // dec2 STRATA_MTP_HC_Q8: the hyper-connection down / up projections as Q8_0 copies (the main layers' format) and the q8_1
+    // group counters their reads need; null: the BF16 reads
+    uint8_t* hc8_ = nullptr;
+    std::vector<std::pair<std::string, uint64_t>> hc8_off_;
+    unsigned* hc8_cnt_ = nullptr;
+    bool make_hc_q8(std::string& err);
+    const uint8_t* hc8(const char* name) const;
+    void hc8_args(strata::kernels::FusedGrArgs& a, const char* down, const char* up) const;
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;

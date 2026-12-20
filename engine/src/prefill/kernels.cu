@@ -3,6 +3,7 @@
 #include "strata/core/dispatch_stats.hpp"
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/prefill/qsa_query_rows.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
@@ -2803,8 +2804,8 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
             return cudaErrorNotSupported;
     }
-    const GtcScratch sc = gdn_tc_scratch();
-    if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
+    const GtcScratch sc0 = gdn_tc_scratch();
+    if (sc0.ti == nullptr) return cudaErrorMemoryAllocation;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
     {   // Check sm_80+ binary/PTX support BEFORE setting dynamic SMEM attributes.
@@ -2859,6 +2860,53 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         gdn_conv_w_kernel<<<dim3(HV, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0, s>>>(
             fqk->history, fqk->qkv, fqk->conv_w, fqk->hbuf, T, fqk->l2eps, 2 * HK);
     }
+    // sm_86/q4_lite overlap: the prep of super-block k+1 runs on `s` into the other scratch set while super-block k
+    // scans on a high-priority side stream; STRATA_GDN_TC_OVERLAP=0 or STRATA_SM86_PERF=0 turns it off.  Same kernels, same bits.
+    static const bool ov_off = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_OVERLAP");
+        const char* p = std::getenv("STRATA_SM86_PERF");   // the sm_86 defaults off: the overlap too
+        return (v && v[0] == '0') || (p && p[0] == '0');
+    }();
+    struct Ov {
+        bool ok = false, tried = false;
+        cudaStream_t hs = nullptr;
+        cudaEvent_t in = nullptr, prep[2] = {}, scan[2] = {};
+    };
+    static Ov ovs[64];
+    GtcScratch sc2 = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    Ov* ov = nullptr;
+    if (!ov_off && T > GSB) {
+        Ov& o = ovs[dev];
+        if (!o.tried) {   // once a device: the card is checked per device (a split may mix cards)
+            o.tried = true;
+            int mj = 0, mn = 0, lo = 0, hi = 0;
+            const bool sm86 = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                              cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && mj == 8 && mn == 6;
+            bool ok = sm86 && strata::core::q4_opt_enabled() && cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess &&
+                      cudaStreamCreateWithPriority(&o.hs, cudaStreamNonBlocking, hi) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&o.in, cudaEventDisableTiming) == cudaSuccess;
+            for (int i = 0; ok && i < 2; ++i)
+                ok = cudaEventCreateWithFlags(&o.prep[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&o.scan[i], cudaEventDisableTiming) == cudaSuccess;
+            o.ok = ok;
+            if (!ok) cudaGetLastError();   // (review G8: clears only what this setup raised, never an earlier error)
+        }
+        // The second set (60.3 MB) is kept for the process, so it is made only while the card keeps 256 MiB free past it.
+        static bool room[64] = {}, room_checked[64] = {};
+        if (o.ok && !room_checked[dev]) {
+            room_checked[dev] = true;
+            size_t fr = 0, tot = 0;
+            constexpr size_t kSet = kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) room[dev] = fr >= kSet + ((size_t) 256 << 20);
+            else cudaGetLastError();
+        }
+        if (o.ok && room[dev]) {
+            sc2 = gdn_tc_scratch(1);
+            if (sc2.ti != nullptr) ov = &o;
+            else cudaGetLastError();   // (the second scratch set could not be made: the one-stream loop)
+        }
+        }
+    }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     if (hist) {
@@ -2867,8 +2915,17 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         // has overwritten at most t0/2 input rows. The next read starts at t0-3.
         only_values<<<dim3(HV,(unsigned)((T+127)/128)),128,0,s>>>(hist,qkv,weights,values,T,1e-6f);
     }
-    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+    const cudaStream_t ss = ov ? ov->hs : s;   // the scans' stream
+    if (ov) {
+        cudaEventRecord(ov->in, s);
+        cudaStreamWaitEvent(ov->hs, ov->in, 0);
+    }
+    int64_t k = 0, t_last = 0;
+    for (int64_t t0 = 0; t0 < T; t0 += GSB, ++k) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        const int b = (int) (k & 1);
+        const GtcScratch sc = ov && b ? sc2 : sc0;
+        if (ov && k >= 2) cudaStreamWaitEvent(s, ov->scan[b], 0);   // the scan two back has read this set
         if (hist) conv_prep<3><<<dim3((unsigned)nch,HK),256,kTcPrepSmem,s>>>(
             hist,qkv,weights,gate,beta,sc.ti,sc.te,sc.sc,sc.kq,sc.pi,t0,T);
         else if (fqk != nullptr) {
@@ -2880,29 +2937,36 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
             else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         }
+        if (ov) {
+            cudaEventRecord(ov->prep[b], s);
+            cudaStreamWaitEvent(ov->hs, ov->prep[b], 0);
+        }
+        t_last = k;
         if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
-            gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
-            if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-            else if (np == 1) gdn_tc_scan_8c_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-            else gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else if (np == 1) gdn_tc_scan_8c_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
-            gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (nm && split) {
-#define STRATA_TCN(NPV) gdn_tc_scan_kernel<true, true, NPV><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16)
+#define STRATA_TCN(NPV) gdn_tc_scan_kernel<true, true, NPV><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16)
             if (np == 2) STRATA_TCN(2);
             else if (np == 1) STRATA_TCN(1);
             else STRATA_TCN(3);
 #undef STRATA_TCN
         } else if (split && np == 2)
-            gdn_tc_scan_kernel<false, true, 2><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 2><<<HV, GTC_CW * 32, kTcScanSmemSplit, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else if (split && np == 1)
-            gdn_tc_scan_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else if (split)
-            gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
-            gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, ss>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        if (ov) cudaEventRecord(ov->scan[b], ss);
     }
+    if (ov) cudaStreamWaitEvent(s, ov->scan[(int) (t_last & 1)], 0);   // what follows on `s` sees the last scan's state and y
     if (fqk != nullptr) {
         gdn_conv_hist_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, s>>>(fqk->history, fqk->qkv, T);
     }
@@ -5003,8 +5067,8 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     for (int i = tid; SWZ == 0 && i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + (i >> 2);
         if (t < T) {
-            if constexpr (R16) uc_pf_l2(reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(R_raw) + t * D + (i & 3) * N + d0));
-            else uc_pf_l2(reinterpret_cast<const float*>(R_raw) + t * D + (i & 3) * N + d0);
+            if constexpr (R16) uc_pf_l2(reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(R_raw) + t * D + (i % HC) * N + d0));
+            else uc_pf_l2(reinterpret_cast<const float*>(R_raw) + t * D + (i % HC) * N + d0);
         }
     }
     auto stage = [&](int kc, int buf) {

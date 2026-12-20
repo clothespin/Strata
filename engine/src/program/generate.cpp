@@ -537,6 +537,11 @@ bool under_wddm() {
 // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 // How many cache slots a prompt-path loan leaves behind (128 on a card with room; a card too short for that lends against 16, see the cache sizing).
 static int64_t g_lend_keep = 128;
+// STRATA_PREFILL_KV_LEND (default on in the q4_lite build with STRATA_Q4_OPT on, an sm_86 card, one GPU, the whole K/V in VRAM, no --batch,
+// --vram-elastic or --peer-device; =0 switches it off; generate only: serve keeps its own prompt buffers): the K/V is elastic
+// (vmm.hpp) with every cell mapped, as the default reserve; a prompt that would borrow expert-cache slots borrows the
+// unused tail of the K/V instead (the cells past the prompt and the answer), which is mapped back, zeroed, after it
+static bool g_kv_lend = false;
 
 // The expert layout is Q4S (a .strata tier's experts read in place, the "sk" layout).  `ExpertLayout::sk` exists only in a build with Q4S
 // (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); a Metal, CPU-only or Flash-Next build has no Q4S layout.
@@ -1771,7 +1776,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -8887,6 +8892,16 @@ int main(int argc, char** argv) {
         // #1428: 2 and 3 GPUs - every placement priced, kept (a few hundred) so the near-tie warning below can name the
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
+        const double balance_tie_pct = strata::program::split_rules::balance_tie_pct_resolve(std::getenv("STRATA_SPLIT_BALANCE_PCT"));
+        std::vector<strata::program::split_rules::BalanceCandidate> feasible;
+        auto min_spare_of = [&](const std::vector<PartStat>& parts) -> int64_t {
+            int64_t ms_spare = INT64_MAX;
+            for (const auto& pt : parts) {
+                const int64_t sp = pt.cap - pt.used;
+                if (sp < ms_spare) ms_spare = sp;
+            }
+            return ms_spare == INT64_MAX ? 0 : ms_spare;
+        };
         auto consider = [&]() {
             if (min_stage_layers > 1 && strata::program::split_rules::smallest_stage(at, g.n_layers) < min_stage_layers)
                 return;
@@ -8899,11 +8914,16 @@ int main(int argc, char** argv) {
             ++tried;
             if (ns <= 3) priced.emplace_back(ms, at);
             const double mx = stage_max(at);
-            if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+            const double cap_limit = best_ms < 1e29 ? best_ms * (1.0 + balance_tie_pct / 100.0) + tie_eps : 1e30;
+            if (ms <= cap_limit) {
+                const auto parts = parts_of(at);
                 // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
                 // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
-                if (gate_on && !can_start(parts_of(at))) return;
-                best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
+                if (gate_on && !can_start(parts)) return;
+                feasible.push_back({at, ms, mx, hm, held, min_spare_of(parts)});
+                if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+                    best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
+                }
             }
         };
         const int64_t L = g.n_layers;
@@ -8932,6 +8952,7 @@ int main(int argc, char** argv) {
         };
         auto search = [&]() {
         priced.clear();
+        feasible.clear();
         if (ns == 2) {
             for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
             // a model with fewer than three layers enumerates nothing: keep the proportional guess rather than
@@ -9039,26 +9060,29 @@ int main(int argc, char** argv) {
                         if (slot_floor && strata::program::split_rules::later_stage_empty({held_at[a], held_at[b], held_at[c], held_at[d]})) continue;
                         ++tried;
                         const double mx = stage_max({k1, k2, k3});
-                        if (!(ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps))) continue;
-                        if (gate_on) {   // the same startability gate as `consider`, over the memoised fills
-                            const int64_t lbs[4] = {0, k1, k2, k3};
-                            const int64_t les[4] = {k1, k2, k3, L};
-                            std::vector<PartStat> parts((size_t) ns);
-                            for (int i = 0; i < ns; ++i) {
-                                const size_t key = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
-                                parts[i].lb = lbs[i];
-                                parts[i].le = les[i];
-                                parts[i].used = used_at[key];
-                                parts[i].cnt = held_at[key];
-                                parts[i].cap = stage_left(i, lbs[i], les[i]);
-                            }
-                            if (!can_start(parts)) continue;
+                        const double cap_limit = best_ms < 1e29 ? best_ms * (1.0 + balance_tie_pct / 100.0) + tie_eps : 1e30;
+                        if (ms > cap_limit) continue;
+                        const int64_t lbs[4] = {0, k1, k2, k3};
+                        const int64_t les[4] = {k1, k2, k3, L};
+                        std::vector<PartStat> parts((size_t) ns);
+                        for (int i = 0; i < ns; ++i) {
+                            const size_t key = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
+                            parts[i].lb = lbs[i];
+                            parts[i].le = les[i];
+                            parts[i].used = used_at[key];
+                            parts[i].cnt = held_at[key];
+                            parts[i].cap = stage_left(i, lbs[i], les[i]);
                         }
-                        best = {k1, k2, k3};
-                        best_ms = std::min(ms, best_ms);
-                        best_max = mx;
-                        best_mass = hm / denom;
-                        best_held = held_at[a] + held_at[b] + held_at[c] + held_at[d];
+                        if (gate_on && !can_start(parts)) continue;
+                        const int64_t h_sum = held_at[a] + held_at[b] + held_at[c] + held_at[d];
+                        feasible.push_back({{k1, k2, k3}, ms, mx, hm / denom, h_sum, min_spare_of(parts)});
+                        if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+                            best = {k1, k2, k3};
+                            best_ms = std::min(ms, best_ms);
+                            best_max = mx;
+                            best_mass = hm / denom;
+                            best_held = h_sum;
+                        }
                     }
             // Four stages into fewer than five layers: nothing was enumerated, so keep the old guess rather
             // than leave `best` empty - an empty split would leave every stage's lb/le unset.
@@ -9067,6 +9091,10 @@ int main(int argc, char** argv) {
             // Beyond four GPUs the placements outnumber any budget worth spending at startup (C(46,4) is
             // 163,185 at five).  Nothing on this rig reaches it.
             proportional();
+        }
+        if (!feasible.empty()) {
+            const auto& win = feasible[strata::program::split_rules::pick_balanced_near_tie(feasible, balance_tie_pct)];
+            best = win.cuts; best_ms = win.ms; best_mass = win.held_mass; best_held = win.held; best_max = win.stage_max;
         }
         };
         search();
@@ -9865,7 +9893,27 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             const char* iv = ::strata::program::RuntimeConfig::value("STRATA_KV_GROW_INIT");
-            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            // STRATA_PREFILL_KV_LEND: on by default inside its gate (below), =0 is the way back; =1 outside the gate says why not
+            const char* kl = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_KV_LEND");
+            const bool kl_set = kl != nullptr && kl[0] != '\0';
+            if (!on && (!kl_set || kl[0] == '1')) {
+                int dev = -1, major = 0, minor = 0;
+                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                (void) cudaGetLastError();
+                // serve too (STRATA_SERVE_KV_LEND=0 keeps serve on its slot loans): a request's prompt buffers go in the K/V cells
+                // past its prompt and answer, as a generate run's do (the serve read's `lend` below)
+                const char* skl = ::strata::program::RuntimeConfig::value("STRATA_SERVE_KV_LEND");
+                const bool serve_ok = !o.serve || ((skl == nullptr || skl[0] != '0') && !o.prefill_head_alias);
+                g_kv_lend = sm86 && strata::core::q4_opt_enabled() && !multi_gpu && o.kv_resident <= 0 && strata::core::vmm_available() &&
+                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0 && serve_ok;
+                if (!g_kv_lend && kl_set)
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND is measured only in the q4_lite build (STRATA_Q4_OPT on) on one sm_86 card, "
+                                         "the whole K/V in VRAM, no --batch, --vram-elastic, --peer-device or --prefill-head-alias "
+                                         "(serve: STRATA_SERVE_KV_LEND not 0): ignored here\n");
+            }
+            if (g_kv_lend) strata::core::qsa_set_kv_elastic(true, o.max_context);   // every cell mapped: the default reserve
+            else strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
         kqp_dev0_vram_bytes = 0;   // KQP-TAKE: the outer one, not a shadow: the <= 26 GiB spec-batch rules (window packing, burst admission) read it
@@ -29680,6 +29728,57 @@ int main(int argc, char** argv) {
                 p.lent_chunk = 0;
                 return true;
             };
+            // STRATA_PREFILL_KV_LEND in serve (g_kv_lend: one sm_86 card, q4_lite with STRATA_Q4_OPT on, no --batch, every K/V
+            // cell mapped): a read's prompt buffers are laid out in a second mapping of K/V cells past this request's prompt
+            // + 64 (the same chunk and tail the slot loan would take, so the same bits), so no expert slot is lent and
+            // nothing is refilled.  The read writes cells below the prompt's end only, and `refill` zeroes the mapping before
+            // any window, decode step or the next read.  The mapping is taken from the far end of the K/V arrays and kept
+            // between requests while every chunk of it is still past the request's prompt (a growing conversation maps
+            // again); a tail too short for the buffers takes new chunks when free VRAM holds them with the spare left (kept
+            // with the mapping, freed when it is dropped), else the slot loan as before.  Only the K/V's chunks are zeroed.
+            // The mapping lives as long as the process (not unmapped at exit, after the CUDA context may be gone).
+            struct ServeKvl {
+                strata::core::VmmRange r;
+                bool on = false;          // a read's buffers are in it now
+                bool keep = false;        // kept after the read (dropped when a later read cannot use it)
+                int64_t n_kv = 0;         // chunks [0, n_kv) are the K/V's (unmapped, never freed); the rest are new ones (freed)
+                void drop() {
+                    for (int64_t i = 0; i < r.chunks(); ++i) {
+                        const strata::core::VmmChunk h = r.unmap(i);
+                        if (i >= n_kv && h != 0) strata::core::vmm_chunk_free(h);
+                    }
+                    r.release();
+                    n_kv = 0;
+                    keep = false;
+                }
+            };
+            static ServeKvl* const skvl_p = new ServeKvl();   // (leaked on purpose: no unmap after the CUDA context is gone)
+            ServeKvl& skvl = *skvl_p;
+            const bool skvl_ok = g_kv_lend && o.serve && strata::core::qsa_kv_elastic() && pf_parts.size() == 1 && stages.empty() &&
+                                 !multi_gpu && !peer.valid() && !o.prefill_head_alias && o.batch <= 0;
+            auto skvl_give_back = [&](std::string& e) -> bool {
+                if (!skvl.on) return true;
+                skvl.on = false;
+                const auto t_gb = Clock::now();
+                // the read's work on every stream (the GDN overlap's too) before its buffers go
+                if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
+                    e = std::string("STRATA_PREFILL_KV_LEND: the prompt's device work failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
+                const uint64_t kv_bytes = (uint64_t) skvl.n_kv * strata::core::vmm_granularity();   // the K/V's chunks come first
+                if (kv_bytes > 0 &&
+                    (cudaMemsetAsync(skvl.r.base(), 0, (size_t) kv_bytes, (cudaStream_t) main_cs) != cudaSuccess ||
+                     cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess)) {
+                    e = "STRATA_PREFILL_KV_LEND: zeroing the K/V tail failed";
+                    return false;
+                }
+                if (!skvl.keep) skvl.drop();
+                if (trace)
+                    std::fprintf(stderr, "strata trace: STRATA_PREFILL_KV_LEND: the K/V tail zeroed%s in %.1f ms\n",
+                                 skvl.keep ? " (mapping kept)" : " and given back",
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_gb).count());
+                return true;
+            };
             auto refill_one = [&](PfPart& p, std::string& e) -> bool {
                 if (p.lent.empty()) {
                     if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
@@ -29696,6 +29795,7 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = ::strata::program::RuntimeConfig::value("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
+                if (!skvl_give_back(e)) return false;
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -29930,6 +30030,104 @@ int main(int argc, char** argv) {
                             }
                         }
                         first = (int32_t) (p.cache->slots() - need_p);
+                    }
+                    if (skvl_ok && &p == &pf_parts.front()) {
+                        // STRATA_PREFILL_KV_LEND (serve): the buffers of this chunk and tail in the K/V's unused cells
+                        if (!skvl_give_back(e)) return false;
+                        const auto t_kv = Clock::now();
+                        // the read writes cells below n only (its last chunk is the prompt's own remainder), and `refill`
+                        // gives the tail back before any window or decode reads, so max_new does not count (serve sends
+                        // context - prompt when a client gives no limit)
+                        const int64_t keep_cells = strata::core::kv_grow_target(n + 64, kvg.step, o.max_context);
+                        std::vector<strata::core::VmmChunk> tail_ch;
+                        strata::core::qsa_kv_elastic_tail(keep_cells, [&](strata::core::VmmChunk h) { tail_ch.push_back(h); });
+                        const uint64_t G = strata::core::vmm_granularity();
+                        const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, want_p, srcp != nullptr, tail_p);
+                        const size_t want_ch = (size_t) ((need + G - 1) / G);
+                        // the kept mapping serves when every chunk of it is still past this request's prompt
+                        bool reuse = false;
+                        if (skvl.keep && want_ch > 0 && (size_t) skvl.r.chunks() >= want_ch && skvl.r.mapped_count() == skvl.r.chunks()) {
+                            std::unordered_set<strata::core::VmmChunk> cur(tail_ch.begin(), tail_ch.end());
+                            reuse = true;   // (the new chunks past n_kv are the mapping's own)
+                            for (int64_t i = 0; i < skvl.n_kv && reuse; ++i) reuse = cur.count(skvl.r.handle(i)) > 0;
+                        }
+                        size_t fresh = 0, have = 0;
+                        size_t fb = 0, tb = 0;
+                        bool mapped = reuse;
+                        if (!reuse) {
+                            skvl.drop();
+                            if (tail_ch.size() >= want_ch && want_ch > 0) {
+                                // the far end: the most cells K (>= keep_cells) whose tail still holds the buffers, so the
+                                // mapping stays past the prompts of the requests that follow
+                                auto count = [&](int64_t cells) {
+                                    size_t c = 0;
+                                    strata::core::qsa_kv_elastic_tail(cells, [&](strata::core::VmmChunk) { ++c; });
+                                    return c;
+                                };
+                                int64_t lo = keep_cells, hi = o.max_context;
+                                while (lo < hi) {
+                                    const int64_t mid = lo + (hi - lo + 1) / 2;
+                                    if (count(mid) >= want_ch) lo = mid; else hi = mid - 1;
+                                }
+                                std::vector<strata::core::VmmChunk> far;
+                                strata::core::qsa_kv_elastic_tail(lo, [&](strata::core::VmmChunk h) { far.push_back(h); });
+                                size_t next = 0;
+                                skvl.n_kv = (int64_t) want_ch;
+                                mapped = far.size() >= want_ch && skvl.r.reserve((uint64_t) want_ch * G) &&
+                                         skvl.r.map_range(0, skvl.r.chunks(), [&] {
+                                             return next < want_ch ? far[next++] : (strata::core::VmmChunk) 0;
+                                         });
+                                skvl.keep = mapped;
+                                have = want_ch;
+                            } else if (want_ch > 0 && !tail_ch.empty()) {
+                                // a tail a little short of the buffers: the rest from new chunks when the free VRAM holds them
+                                // with STRATA_PREFILL_LEND_FREE (default 512) MiB to spare, as generate's first-fit spill does
+                                have = tail_ch.size();
+                                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                                    const char* lf = std::getenv("STRATA_PREFILL_LEND_FREE");
+                                    const long long lf_mib = lf != nullptr && lf[0] != '\0' ? std::atoll(lf) : -1;
+                                    const uint64_t spare = (uint64_t) (lf_mib >= 0 ? lf_mib : 512) << 20;
+                                    const uint64_t short_b = (uint64_t) (want_ch - have) * G;
+                                    if ((uint64_t) fb > spare && short_b <= (uint64_t) fb - spare) fresh = want_ch - have;
+                                }
+                                (void) cudaGetLastError();
+                                size_t next = 0;
+                                skvl.n_kv = (int64_t) have;
+                                mapped = have + fresh >= want_ch && skvl.r.reserve((uint64_t) want_ch * G) &&
+                                         skvl.r.map_range(0, skvl.r.chunks(), [&] {
+                                             return next < have ? tail_ch[next++] : (strata::core::VmmChunk) 0;   // 0: a new chunk
+                                         });
+                                skvl.keep = mapped;   // the new chunks stay with the mapping (taken with the spare above left free)
+                            }
+                        }
+                        std::string rl_err;
+                        if (mapped) skvl.on = true;   // (the give-back below unmaps it again when the layout fails)
+                        if (mapped && p.sp->relayout(want_p, skvl.r.base(), (uint64_t) skvl.r.chunks() * G, rl_err, tail_p)) {
+                            p.first_now = -2;   // laid out in the K/V tail: the next slot loan lays out again
+                            p.lent_chunk = want_p;
+                            if (trace)
+                                std::fprintf(stderr, "strata trace: STRATA_PREFILL_KV_LEND: %lld tokens (tail %lld) in %zu chunks (%zu new%s) past K/V cell "
+                                                     "%lld, no slots lent, %.1f ms\n", (long long) want_p, (long long) tail_p, want_ch, fresh,
+                                             reuse ? ", mapping kept from the last read" : "",
+                                             (long long) keep_cells, std::chrono::duration<double, std::milli>(Clock::now() - t_kv).count());
+                            continue;
+                        }
+                        if (!mapped) {
+                            skvl.drop();   // (K/V chunks unmapped, never freed; new ones freed)
+                        } else {
+                            if (!skvl_give_back(e)) return false;
+                            p.first_now = -2;   // the failed relayout may have rebound buffers into the tail: lay out on the slots again
+                        }
+                        static bool said_short = false;
+                        if (!said_short || trace) {
+                            said_short = true;
+                            std::fprintf(stderr, "strata serve: STRATA_PREFILL_KV_LEND: %s (buffers %.2f GiB, K/V past cell %lld %.2f GiB, "
+                                                 "%.2f GiB free): this read lends cache slots\n",
+                                         !mapped ? "the K/V past this request is too short for the prompt buffers (or could not be mapped)"
+                                                 : rl_err.c_str(),
+                                         (double) need / 1073741824.0, (long long) keep_cells,
+                                         (double) tail_ch.size() * (double) G / 1073741824.0, (double) fb / 1073741824.0);
+                        }
                     }
                     if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
                         const auto t_rl = Clock::now();
@@ -36294,6 +36492,14 @@ int main(int argc, char** argv) {
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
         share_default_ok());   // H11   // before the chunk below sizes the loan
     bool kvg_started = false;   // the elastic K/V took this run's cells
+    // STRATA_PREFILL_KV_LEND: the second mapping of the K/V tail (the prompt buffers).  Dropped when the run ends, after
+    // the answer: its chunks are the K/V's, so they are unmapped here and never freed.
+    struct KvlAlias {
+        strata::core::VmmRange r;
+        ~KvlAlias() {
+            for (int64_t i = 0; i < r.chunks(); ++i) (void) r.unmap(i);
+        }
+    } kvl_alias;
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
@@ -36302,6 +36508,26 @@ int main(int argc, char** argv) {
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
+        bool lend_spill = false;   // STRATA_PREFILL_LEND_FREE: a partial loan, the rest of the prompt buffers allocated
+        strata::core::VmmRange& kvl_range = kvl_alias.r;    // STRATA_PREFILL_KV_LEND: the K/V tail, mapped for the prompt buffers
+        std::vector<strata::core::VmmChunk> kvl_chunks;     // its chunks not mapped there
+        bool kvl = false;
+        uint64_t kvl_borrow_bytes = 0;
+        // the K/V tail as it was: zeroed through the second mapping (as the elastic grow leaves new cells), then that
+        // mapping dropped; the chunks stay the K/V's (unmap hands them back without freeing them)
+        // `drop`: the second mapping goes now (the loan was not taken); else it stays until the run ends (kvl_alias)
+        auto kvl_give_back = [&](cudaStream_t zs, bool drop) -> bool {
+            bool ok = true;
+            if (kvl_range.mapped_count() > 0) {
+                ok = cudaMemsetAsync(kvl_range.base(), 0, (size_t) kvl_range.mapped_bytes(), zs) == cudaSuccess && cudaStreamSynchronize(zs) == cudaSuccess;
+            }
+            if (drop) {
+                for (int64_t i = 0; i < kvl_range.chunks(); ++i) (void) kvl_range.unmap(i);
+                kvl_range.release();
+            }
+            kvl_chunks.clear();
+            return ok;
+        };
         if (!o.no_prefill_borrow && !host_res.empty() && d_res != nullptr) {
             int64_t chunk = o.prefill_chunk;
             const int64_t chunk_in = chunk;
@@ -36451,6 +36677,111 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // STRATA_PREFILL_LEND_FREE=<MiB> (opt-in, one GPU): lend only the part of the prompt buffers that the free VRAM, less <MiB>
+            // kept back for what is allocated after the prompt path (the verify arena, the draft model's buffers, the graphs), cannot
+            // hold; the rest is allocated (the borrow spills, Prefill::init borrow_spill).  Every lent slot costs a streamed expert in
+            // each chunk and a refill after the prompt (8K on a 3090: 1,833 slots, ~130 ms refill + the unhidden part of 5 GiB of
+            // copies).  The chunk is decided above and does not change, so the prompt's arithmetic is the same: bit-identical.
+            static const int64_t lend_free_mib = [] { const char* e = std::getenv("STRATA_PREFILL_LEND_FREE"); return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) -1; }();
+            // Measured only in the q4_lite CUDA build (strata/core/q4_opt.hpp, STRATA_Q4_OPT on) on an sm_86 card (RTX 3090): anywhere else the switch is
+            // ignored with one line, and the loan is today's (unset: the same path, byte for byte).
+            static const bool lend_free_ok = [] {
+                if (lend_free_mib < 0) return false;
+                int dev = -1, major = 0, minor = 0;
+                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                (void) cudaGetLastError();
+                const bool ok = sm86 && strata::core::q4_opt_enabled();
+                if (!ok)
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_LEND_FREE is measured only in the q4_lite build (STRATA_Q4_OPT on) on an sm_86 card: ignored here\n");
+                return ok;
+            }();
+            if (k > 0 && lend_free_ok && !multi_gpu && !peer.valid()) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    const uint64_t keep = (uint64_t) lend_free_mib << 20;
+                    const uint64_t avail = (uint64_t) fb > keep ? (uint64_t) fb - keep : 0;
+                    const uint64_t own_need = strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
+                    const int64_t k0 = k;
+                    if (avail >= own_need) {
+                        k = 0;
+                    } else {
+                        // the smallest loan whose spilled takes fit: init's own take sequence, first-fit into the lent slots
+                        // (Prefill::set_borrow_first_fit), the misses at cudaMalloc's 2 MiB page (Prefill::bytes_spilled)
+                        auto spilled = [&](int64_t kk) {
+                            return strata::prefill::Prefill::bytes_spilled(g, ss, chunk, srcp != nullptr, bytes_from_slots(kk));
+                        };
+                        int64_t lo = 1, hi = k0;
+                        while (lo < hi) {
+                            const int64_t mid = lo + (hi - lo) / 2;
+                            if (spilled(mid) <= avail) hi = mid; else lo = mid + 1;
+                        }
+                        if (lo < k0 && spilled(lo) <= avail) {
+                            k = lo;
+                            lend_spill = true;
+                            strata::prefill::Prefill::set_borrow_first_fit(true);
+                        }
+                    }
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_LEND_FREE=%lld: %.2f GiB of VRAM free, %.2f GiB for the prompt buffers "
+                                         "(%.2f GiB needed): the prompt path borrows %lld of %lld cache slots%s\n",
+                                 (long long) lend_free_mib, (double) fb / 1073741824.0, (double) avail / 1073741824.0,
+                                 (double) own_need / 1073741824.0, (long long) k, (long long) k0, lend_spill ? ", the rest allocated" : "");
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (k > 0 && g_kv_lend && strata::core::qsa_kv_elastic()) {
+                // STRATA_PREFILL_KV_LEND: the K/V keeps the cells this run reaches; the chunks of the rest hold the prompt
+                // buffers (first-fit, the misses allocated) when free VRAM covers the misses; else they go back at once
+                const Clock::time_point ks0 = Clock::now();
+                const int64_t keep_cells = strata::core::kv_grow_target(n_prompt + o.max_new + 64, kvg.step, o.max_context);
+                strata::core::qsa_kv_elastic_tail(keep_cells, [&](strata::core::VmmChunk h) { kvl_chunks.push_back(h); });
+                size_t next = 0;
+                const uint64_t G = strata::core::vmm_granularity();
+                // only the chunks the prompt buffers need (and one spare for first-fit's gaps): the mapping's cost goes with its size
+                const uint64_t own_need = strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
+                const size_t want = (size_t) ((own_need + G - 1) / G) + 1;
+                if (kvl_chunks.size() > want) kvl_chunks.resize(want);
+                // STRATA_KV_LEND_FAULT=1 (test only): the second mapping fails, as a VA reserve or map failure would
+                static const bool kvl_fault = [] { const char* f = std::getenv("STRATA_KV_LEND_FAULT"); return f != nullptr && f[0] == '1'; }();
+                if (kvl_fault && !kvl_chunks.empty())
+                    std::fprintf(stderr, "strata generate: STRATA_KV_LEND_FAULT=1: the K/V tail's second mapping reports failure\n");
+                // the free-VRAM check first (it needs only the size): a tail too short for the buffers is not mapped at all
+                const char* lf = std::getenv("STRATA_PREFILL_LEND_FREE");
+                // (review G8: a negative value reads as not given, here and at the switch above: the 512 MiB default)
+                const long long lf_mib = lf != nullptr && lf[0] != '\0' ? std::atoll(lf) : -1;
+                const uint64_t keep = (uint64_t) (lf_mib >= 0 ? lf_mib : 512) << 20;
+                const uint64_t tail_bytes = (uint64_t) kvl_chunks.size() * G;
+                size_t fb = 0, tb = 0;
+                const bool fits = !kvl_chunks.empty() && cudaMemGetInfo(&fb, &tb) == cudaSuccess && (uint64_t) fb > keep &&
+                                  strata::prefill::Prefill::bytes_spilled(g, ss, chunk, srcp != nullptr, tail_bytes) <= (uint64_t) fb - keep;
+                (void) cudaGetLastError();
+                if (!fits && !kvl_chunks.empty())
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V keeps %lld cells; its other %.2f GiB cannot hold the prompt "
+                                         "buffers with the free VRAM: not mapped, the cache lends slots\n",
+                                 (long long) keep_cells, (double) tail_bytes / 1073741824.0);
+                const bool kvl_mapped = fits && !kvl_fault && kvl_range.reserve((uint64_t) kvl_chunks.size() * G) &&
+                    kvl_range.map_range(0, kvl_range.chunks(), [&] { return next < kvl_chunks.size() ? kvl_chunks[next++] : (strata::core::VmmChunk) 0; });
+                if (fits && !kvl_mapped)
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V tail could not be mapped for the prompt buffers: the cache lends slots\n");
+                if (kvl_mapped) {
+                    kvl_chunks.erase(kvl_chunks.begin(), kvl_chunks.begin() + (std::ptrdiff_t) next);
+                    const uint64_t kvl_bytes = (uint64_t) kvl_range.chunks() * G;
+                    kvl = true;
+                    kvl_borrow_bytes = kvl_bytes;
+                    k = 0;
+                    lend_spill = true;
+                    strata::prefill::Prefill::set_borrow_first_fit(true);
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V keeps %lld cells; its other %.2f GiB hold the prompt buffers "
+                                         "(no cache slots lent) (mapped in %.1f ms)\n",
+                                 (long long) keep_cells, (double) kvl_bytes / 1073741824.0,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - ks0).count());
+                }
+                if (!kvl && !kvl_give_back((cudaStream_t) main_cs, true)) {
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V could not be mapped back\n");
+                    return 1;
+                }
+            }
             if (k > 0) {   // the lent slots are refilled after the prompt
                 const int32_t first = (int32_t) (xcache.slots() - k);
                 // the elastic K/V first: its hot experts move into slots of the loan, which are refilled after it
@@ -36470,12 +36801,16 @@ int main(int argc, char** argv) {
                              (double) borrow_bytes / 1073741824.0);
             }
         }
+        if (kvl) {
+            borrow = kvl_range.base();
+            borrow_bytes = kvl_borrow_bytes;
+        }
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
-                          borrow_bytes)) {
+                          borrow_bytes, lend_spill && borrow != nullptr)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -36522,6 +36857,20 @@ int main(int argc, char** argv) {
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (kvl) {   // STRATA_PREFILL_KV_LEND: the K/V tail back, zeroed (the prompt buffers there are not used again)
+            const Clock::time_point kv0 = Clock::now();
+            if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {   // the prompt's work, before its buffers go
+                std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the prompt's device work failed: %s\n", cudaGetErrorString(se));
+                return 1;
+            }
+            if (!kvl_give_back((cudaStream_t) main_cs, false)) {
+                std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V could not be mapped back\n");
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: STRATA_PREFILL_KV_LEND: the K/V tail zeroed (%.1f ms); the prompt's mapping of it goes when the run ends\n",
+                         std::chrono::duration<double, std::milli>(Clock::now() - kv0).count());
+            borrow = nullptr;   // nothing to refill
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (borrow != nullptr && o.expert_cache > 0 && xcache.slots() > 0) {
