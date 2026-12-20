@@ -77,6 +77,32 @@ class FatalGpuRestart(unittest.TestCase):
         S.StrataEngine._raise_if_fatal_gpu(eng, "ERR the prompt (9 tokens) and max_new 5 are more than the context 8")   # no exception
         self.assertFalse(eng.ended)
 
+    def test_a_plain_cuda_error_line_is_a_fatal_gpu_error(self):
+        # Batch/DFlash2/prompt paths used to print the raw verifier error and let the engine exit code 1: the server
+        # called it RAM or an ordinary error.  The CUDA text itself must be enough to mark the engine dead and fatal.
+        for line in ("ERR verify batch: layer 28 never rang (an illegal memory access was encountered)",
+                     "ERR dflash2 draft: an illegal memory access was encountered"):
+            with self.subTest(line=line):
+                eng = types.SimpleNamespace(last_err=None, ended=False)
+                with self.assertRaises(S.EngineDied) as cm:
+                    S.StrataEngine._raise_if_fatal_gpu(eng, line)
+                self.assertIn("illegal memory access", str(cm.exception))
+                self.assertTrue(eng.ended)
+                self.assertTrue(eng.last_err.startswith("fatal GPU error"))
+
+    def test_a_plain_cuda_error_line_counts_in_the_restart_guard(self):
+        svc = self.make(100, err="verify batch: layer 28 never rang (an illegal memory access was encountered)")
+        self.note(svc)
+        self.assertEqual(len(svc._fatal_gpu_times), 1)
+
+    def test_death_note_calls_a_plain_cuda_error_a_graphics_card_error_not_ram(self):
+        eng = types.SimpleNamespace(silent_note=None, log_path="",
+                                    last_err="verify batch: layer 28 never rang (an illegal memory access was encountered)")
+        note = S.StrataEngine.death_note(eng)
+        self.assertIn("graphics card reported a fatal error", note)
+        self.assertIn("illegal memory access", note)
+        self.assertNotIn("running out of RAM", note)
+
 
 if __name__ == "__main__":
     unittest.main()

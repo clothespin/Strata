@@ -254,6 +254,29 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     return start, reason
 
 
+# A closing tag alone on the reply's last line that closes nothing the reply opened (`</br>` written where the tool call
+# belongs, then the stop).  The dialects' own closers are not it: the parser and dead_markup_tail read those.
+_STRAY_NAME = r"[A-Za-z][A-Za-z0-9_:.\-]{0,31}"
+_STRAY_CLOSER = re.compile(r"</(" + _STRAY_NAME + r")>\s*\Z")
+_STRAY_PREFIX = re.compile(r"<(?:/(?:" + _STRAY_NAME + r"(?:>\s*)?)?)?\Z")     # what a stray closer looks like while it arrives
+_DIALECT_TAGS = frozenset({"tool_call", "function", "parameter", "think", "tool_response", "function_calls", "invoke"})
+
+
+def stray_closer_tail(held: str, before: str) -> str | None:
+    """The tag name when `held` (the reply's end, from a line start) is one closing tag and nothing else, and `before`
+    (the reply's text ahead of it) opens no such tag: `</br>` after a sentence that announces a call.  None for a tag
+    the reply opened (an HTML answer that ends in `</html>`) and for the dialects' own closers."""
+    m = _STRAY_CLOSER.match(held)
+    if m is None:
+        return None
+    name = m.group(1)
+    if name.lower() in _DIALECT_TAGS:
+        return None
+    if re.search(r"<" + re.escape(name) + r"(?![A-Za-z0-9_:.\-])", before, re.I):
+        return None
+    return name
+
+
 def markup_names(text: str) -> list[str]:
     """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
     out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
@@ -265,8 +288,11 @@ def markup_names(text: str) -> list[str]:
 
 
 def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml") -> str:
-    """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
-    what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
+    """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint.
+    "stray_closer": the reply ended in a closing tag that closes nothing, where a call belongs (stray_closer_tail); the
+    note does not repeat the tag."""
+    what = {"stray_closer": "",
+            "rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
             "unreadable": "it is not in a form that can be read"}[reason]
     listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
@@ -279,6 +305,12 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
         example = '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n'
     else:
         example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
+    if reason == "stray_closer":
+        return ("[Strata server] Your last reply stopped at a stray closing tag that is no part of a tool call; the tag "
+                f"was removed and no tool was run. The tools you can call are: {listed}. If you meant to call a tool, "
+                "write the call now in this form, with a tool from that list:\n"
+                f"{example}"
+                "or go on in plain text if no tool is needed.")
     return (f"[Strata server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "
             f"call are: {listed}. Write the call again in this form, with a tool from that list:\n"
             f"{example}"
@@ -295,6 +327,7 @@ class ToolMarkupHold:
         self.held: list[Event] = []
         self.text = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
+        self.stray = False                              # the held text is a stray-closer candidate (stray_closer_tail), no block
         self.sent: list[str] = []
         self.prev = ""                                  # the last characters sent (a line start at the reply's start)
         self.fences = 0                                 # ``` marks sent so far
@@ -316,6 +349,21 @@ class ToolMarkupHold:
                 return m.start()
         return -1
 
+    def _stray(self, text: str) -> int:
+        """Where `text` ends in what may be a lone closing tag at a line start (whole, or as far as it has arrived)."""
+        i = text.find("<")
+        while i >= 0:
+            seen = self.prev + text[:i]
+            if (_STRAY_PREFIX.match(text, i) and _line_start(seen, len(seen))
+                    and (self.fences + text[:i].count("```")) % 2 == 0):
+                return i
+            i = text.find("<", i + 1)
+        return -1
+
+    def stray_tail(self) -> str | None:
+        """The tag's name when the held text is a stray closing tag the reply ends in."""
+        return stray_closer_tail(self.text, self.reply_text()) if self.stray and self.held else None
+
     def push(self, evs: list) -> list:
         out = []
         for ev in evs:
@@ -327,10 +375,19 @@ class ToolMarkupHold:
                 out.append(ev)
                 continue
             text = ev.text or ""
+            if self.stray:                              # a candidate and what follows it are read again as one piece
+                text = self.text + text
+                ev, self.held, self.text, self.stray = Event("content", text), [], "", False
             if not self.held:
                 p = self._opener(text) if self.armed and text else -1
                 if p < 0:
-                    out.append(self._send(ev))
+                    q = self._stray(text) if self.armed and text else -1
+                    if q < 0:
+                        out.append(self._send(ev))
+                        continue
+                    if q:
+                        out.append(self._send(Event("content", text[:q])))
+                    self.held, self.text, self.stray = [Event("content", text[q:])], text[q:], True
                     continue
                 if p:
                     out.append(self._send(Event("content", text[:p])))
@@ -345,11 +402,11 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, self.held, self.text, self.closed, self.stray = self.held, [], "", False, False
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed = self.text, [], "", False
+        text, self.held, self.text, self.closed, self.stray = self.text, [], "", False, False
         return text
 
     def reply_text(self) -> str:

@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, OutputParser  # noqa: E402
 from serve.server import (ByteTokenizer, MockEngine, Service, ToolMarkupHold, closest_declared,  # noqa: E402
                           dead_markup_tail, markup_names, serve)
+from serve.server_parts.core import stray_closer_tail  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DECLARED = ["pwsh", "read", "write", "edit", "glob", "grep", "background_jobs", "ask_user_question", "todo_write",
@@ -304,6 +305,115 @@ class ServerRetry(unittest.TestCase):
         r = self.post("/v1/responses", {"model": "m", "max_output_tokens": 4000, "input": "x",
                                         "tools": [{"type": "function", "name": n, "parameters": P} for n in DECLARED]})
         self.assertEqual(r.get("strata_unread_tool_markup"), want)
+
+
+class StrayCloser(unittest.TestCase):
+    """A reply to a request with tools that ends in a closing tag which closes nothing (`</br>` on its own line where the
+    call belongs, then the stop) is held back and its end written again once, as dead tool-call markup is."""
+
+    STRAY = "Crash again - running without `tail` to see the real error:\n</br>"
+
+    def test_the_tail(self):
+        for held, before, want in [("</br>", "Checking the log:\n", "br"), ("</br>\n", "", "br"), ("</p>", "one\n", "p"),
+                                   ("</div>", "<div>\nhello\n", None),          # the reply opened it
+                                   ("</br>", "a line<br>\n", None),
+                                   ("</tool_call>", "x\n", None), ("</function>", "", None), ("</think>", "", None),
+                                   ("</br> and more", "x\n", None), ("<br>", "x\n", None), ("</>", "", None)]:
+            with self.subTest(held=held, before=before):
+                self.assertEqual(stray_closer_tail(held, before), want)
+
+    def test_held_whole_and_in_pieces(self):
+        for step in (0, 1, 2, 3, 7):
+            with self.subTest(step=step):
+                out, hold = run_hold(self.STRAY, step)
+                self.assertEqual(hold.stray_tail(), "br")
+                self.assertEqual(hold.reply_text(), self.STRAY[:-len("</br>")])
+                self.assertNotIn("</br>", "".join(e.text or "" for e in out))
+
+    def test_what_is_not_held_to_the_end(self):
+        for raw in ["Use a break:\n</br>\nand go on.",                # the reply goes on: text
+                    "Like this:\n```html\n<p>x\n</p>\n```",            # inside a fence
+                    "The tag </br> is not valid HTML.",                # not at a line start
+                    "a < b and\n<3 hearts", "x\n</ br>", "x\n<br>"]:
+            for step in (0, 1, 3):
+                with self.subTest(raw=raw, step=step):
+                    out, hold = run_hold(raw, step)
+                    self.assertIsNone(hold.stray_tail())
+                    self.assertEqual("".join(e.text or "" for e in out + hold.release()), raw)
+
+    def test_a_tag_the_reply_opened_is_no_stray(self):
+        raw = "<section>\nhello\n</section>"
+        out, hold = run_hold(raw, 1)
+        self.assertIsNone(hold.stray_tail())
+        self.assertEqual("".join(e.text or "" for e in out + hold.release()), raw)
+
+    def test_a_declared_call_after_it_is_read(self):
+        out, hold = run_hold("Checking:\n</br>\n" + call("pwsh", command="ls"), 1)
+        self.assertEqual([e.call.name for e in out if e.kind == "tool_call"], ["pwsh"])
+        self.assertIsNone(hold.stray_tail())
+
+
+class ServerStrayCloser(ServerRetry):
+    STRAY = StrayCloser.STRAY
+
+    def test_the_end_is_written_again_as_a_call(self):
+        self.start(["</think>\n\n" + self.STRAY, call("pwsh", command="ls")])
+        b = self.chat()
+        msg = b["choices"][0]["message"]
+        self.assertEqual(b["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual([c["function"]["name"] for c in msg["tool_calls"]], ["pwsh"])
+        self.assertEqual(msg["content"].strip(), self.STRAY[:-len("</br>")].strip())
+        self.assertNotIn("strata_unread_tool_markup", b)
+        self.assertEqual(len(self.engine.prompts), 2)
+        note = self.tok.decode(self.engine.prompts[1])[len(self.tok.decode(self.engine.prompts[0])):]
+        self.assertIn("stray closing tag", note.split("<|im_start|>user\n", 1)[1])
+        self.assertNotIn("</br>", note.split("<|im_start|>user\n", 1)[1])     # the note does not repeat the tag
+        for n in DECLARED:
+            self.assertIn(n, note)
+        self.assertTrue(note.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        self.assertEqual(self.metric("strata:tool_markup_retries_total"), 1)
+
+    def test_streamed_the_tag_never_reaches_the_client(self):
+        self.start(["</think>\n\n" + self.STRAY, call("pwsh", command="ls")])
+        raw = self.chat(stream=True)
+        self.assertNotIn("</br>", raw)
+        self.assertNotIn("br>", raw)
+        self.assertIn('"pwsh"', raw)
+
+    def test_one_retry_only(self):
+        self.start(["</think>\n\n" + self.STRAY, "Again:\n</br>"])
+        b = self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(b["choices"][0]["message"]["content"].endswith("Again:\n</br>"))
+
+    def test_not_without_tools_not_when_switched_off_not_for_a_tag_the_reply_opened(self):
+        self.start(["</think>\n\n" + self.STRAY, call("pwsh", command="ls")])
+        b = self.post("/v1/chat/completions", {"model": "m", "max_tokens": 4000,
+                                               "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.STRAY)
+        self.start(["</think>\n\n" + self.STRAY, call("pwsh", command="ls")], env={"STRATA_TOOL_MARKUP_RETRY": "0"})
+        self.assertEqual(self.chat()["choices"][0]["message"]["content"], self.STRAY)
+        self.assertEqual(len(self.engine.prompts), 1)
+        page = "Here is the page:\n<main>\nhello\n</main>"
+        self.start(["</think>\n\n" + page, call("pwsh", command="ls")])
+        for stream in (False, True):
+            self.engine.prompts.clear()
+            b = self.chat(stream=stream)
+            self.assertEqual(len(self.engine.prompts), 1)
+            if stream:
+                chunks = [json.loads(x[6:]) for x in b.splitlines() if x.startswith("data: {")]
+                text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+            else:
+                text = b["choices"][0]["message"]["content"]
+            self.assertEqual(text, page)
+
+    def test_no_room_left_no_retry(self):
+        self.start(["</think>\n\n" + self.STRAY, call("pwsh", command="ls")])
+        b = self.chat(max_tokens=400)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.STRAY)
 
 
 class JsonAndInklingHoldAndMinFloor(unittest.TestCase):

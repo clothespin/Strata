@@ -88,8 +88,8 @@ class UpdatePull(unittest.TestCase):
         git(self.origin, "commit", "-q", "-am", "v2")
         rc, call, out = self.update(self.clone, self.clone / "setup.py")
         self.assertEqual(rc, 1)
-        self.assertIn("setup.py", out)                                          # git names the file that stops the pull
-        self.assertIn("overwritten", out)
+        self.assertTrue("setup.py" in out or "unstaged changes" in out)         # git names the file (older git) or the unstaged changes (newer git)
+        self.assertTrue("overwritten" in out or "cannot pull" in out)
         self.assertIn("git pull did not succeed (the reason is above)", out)
 
     def test_u1_a_remote_that_cannot_be_reached_says_why(self):
