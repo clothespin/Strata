@@ -11586,11 +11586,23 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
     lazy = False
+    template_path = tpath / "chat_template.jinja"
+    if not template_path.exists():
+        template_path = ROOT / "serve/chat_template.jinja"
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = vision_policy(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg))))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say; AMD main route: the CPU reader, qwen4_kind.amd_main_cpu_reader)
         vision = None
+        session_inputs = {
+            "STRATA_SESSION_TOKENIZER_DIR": str(tpath.resolve()),
+            "STRATA_SESSION_TEMPLATE": str(template_path.resolve()),
+        }
+        for name, key in (("MODEL", "model"), ("MMPROJ", "mmproj")):
+            path = (cfg.get("vision") or {}).get(key)
+            if path:
+                session_inputs[f"STRATA_SESSION_VISION_{name}"] = str((Path(cfg.get("cwd") or ".") / path).resolve())
+        cfg = {**cfg, "env": {**(cfg.get("env") or {}), **session_inputs}}
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
