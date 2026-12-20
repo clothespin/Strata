@@ -357,7 +357,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     openai_collect,
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
-                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
+                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser, Qwen4OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS,
@@ -388,6 +388,7 @@ from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
+from serve import qwen4_encoder  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -5435,8 +5436,10 @@ class Service:
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
+        self.qwen4_native = qwen4_encoder.native_enabled()   # Qwen4: the prompt as Qwen's own chat encoder builds it (serve/qwen4_encoder.py); config "qwen4_native_encoder": false or STRATA_QWEN4_NATIVE_ENCODER=0: the template
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.think_end = THINK_END
+        self.delimiter_ids = None                     # Qwen4: the control-token ids the parser reads by id (set_family)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -5475,6 +5478,9 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+            if getattr(self, "parser_cls", None) is OutputParser:           # its delimiters are control tokens: read by id, not found in the decoded text (Qwen4OutputParser)
+                self.parser_cls = Qwen4OutputParser
+                self.delimiter_ids = qwen4_dialect.delimiter_ids(self.tok)
         if family == "deepseek41":                            # DeepSeek-V4.1-Flash-1214: parallel DSML tool calls, thinking ON, EOS id 1
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
@@ -6750,6 +6756,8 @@ class Service:
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
             return self.template.render(messages, tools=tools, **kwargs)
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
+            if self.uses_native_qwen4_encoder():
+                return qwen4_encoder.render(messages, tools, kwargs).text
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
@@ -6803,12 +6811,23 @@ class Service:
                              "message, so it cannot be continued")
         return rendered[:rendered.index(self.CONTINUE_MARK)]
 
+    def uses_native_qwen4_encoder(self) -> bool:
+        """Qwen4 renders its prompt with Qwen's own chat encoder (serve/qwen4_encoder.py) instead of the pack's template."""
+        return getattr(self, "family", None) == "qwen4" and getattr(self, "qwen4_native", False) is True
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
-        prompts without adding or replacing one."""
+        prompts without adding or replacing one.
+        Qwen4 (uses_native_qwen4_encoder): the encoder's segments, each tokenized on its own (`breaks`), the data as plain text:
+        no marks are needed, and the ids are the reference encoder's."""
+        if self.uses_native_qwen4_encoder():
+            rendered = qwen4_encoder.render(messages, tools, kwargs)
+            if self.prompts is not None:
+                return self.prompts.encode(rendered.text, rendered.plain, store, breaks=rendered.breaks)
+            return self.tok.encode(rendered.text, parse_special=True, plain=rendered.plain, breaks=rendered.breaks)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
@@ -7245,6 +7264,15 @@ class Service:
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
+            if self.uses_native_qwen4_encoder():              # the encoder's segments (encode_prompt's rule): the marker is data, so it is cut out of the text, its spans and its breaks
+                rendered = qwen4_encoder.render(msgs, tools, {**kwargs, "add_generation_prompt": False})
+                text, plain, breaks = rendered.text, rendered.plain, rendered.breaks
+                cut = text.find(self.PREFIX_END)
+                if cut >= 0:
+                    text = text[:cut]
+                    plain = [(a, min(b, cut)) for a, b in plain if a < cut]
+                    breaks = [b for b in breaks if b < cut]
+                return self.tok.encode(text, parse_special=True, plain=plain, breaks=breaks)
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
@@ -7561,15 +7589,14 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
-        think_end_special_id = None
-        if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
-            try:
-                te_special = self.tok.encode(self.think_end, parse_special=True)
-                te_plain = self.tok.encode(self.think_end, parse_special=False)
-                if len(te_special) == 1 and te_special != te_plain:
-                    think_end_special_id = te_special[0]
-            except Exception:                           # noqa: BLE001
-                think_end_special_id = None
+        # Qwen4: the parser reads `</think>` / `<tool_call>` / `</tool_call>` by token id (Qwen4OutputParser): a token's piece goes in with whether it is one
+        # of those control tokens, here and for the tokens the server writes into the output itself (a close, a wrap-up, a forced call)
+        delimiter_ids = self.delimiter_ids if isinstance(parser, Qwen4OutputParser) else None
+
+        def feed_piece(t, piece):
+            if delimiter_ids is not None:
+                return parser.feed_token(piece, is_special=(t in delimiter_ids))
+            return parser.feed(piece)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7835,10 +7862,8 @@ class Service:
                                 ltail = (ltail + piece)[-16:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
-                                elif think_end_special_id is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
                                 else:
-                                    evs = cut(parser.feed(piece))
+                                    evs = cut(feed_piece(t, piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -7994,7 +8019,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(feed_piece(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -8044,7 +8069,7 @@ class Service:
                                         n += 1
                                         raw_ids.append(t)
                                         thinking_n += parser.state in ("reasoning", "rcall")
-                                        evs = cut(parser.feed(detok.push(t)))
+                                        evs = cut(feed_piece(t, detok.push(t)))
                                         self._note(n, evs, st, rate)
                                         for ev in evs:
                                             yield "event", ev
@@ -8195,7 +8220,7 @@ class Service:
                                 n += 1
                                 raw_ids.append(t)
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                evs = cut(parser.feed(detok.push(t)))
+                                evs = cut(feed_piece(t, detok.push(t)))
                                 self._note(n, evs, st, rate)
                                 for ev in evs:
                                     yield "event", ev
@@ -11926,6 +11951,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(retry, bool):
         raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
     svc.tool_markup_retry = svc.tool_markup_retry and retry
+    native = cfg.get("qwen4_native_encoder", True)     # Qwen4: Qwen's own chat encoder builds the prompt (serve/qwen4_encoder.py); false (or STRATA_QWEN4_NATIVE_ENCODER=0) is the pack's template
+    if not isinstance(native, bool):
+        raise SystemExit(f"[strata] config \"qwen4_native_encoder\" must be true or false, not {native!r}")
+    svc.qwen4_native = qwen4_encoder.native_enabled(native)
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

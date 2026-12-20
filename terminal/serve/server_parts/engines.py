@@ -1285,16 +1285,17 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
-    def encode(self, text, parse_special=False, plain=()):
-        return self.encode_marked(text, parse_special, plain)[0]
+    def encode(self, text, parse_special=False, plain=(), breaks=()):
+        return self.encode_marked(text, parse_special, plain, breaks)[0]
 
-    def encode_marked(self, text, parse_special=False, plain=()):
-        """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder."""
+    def encode_marked(self, text, parse_special=False, plain=(), breaks=()):
+        """encode() and its resume points (after each special), as strata_tokenizer's for PromptEncoder.  `breaks`: a literal a break cuts is no match."""
         out, marks, i = [], [], 0
+        breaks = sorted(set(breaks))
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
                 if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
-                        a <= i < b for a, b in plain):
+                        a <= i < b for a, b in plain) and not any(i < b < i + len(s) for b in breaks):
                     out.append(256 + k)
                     i += len(s)
                     marks.append((i, len(out)))

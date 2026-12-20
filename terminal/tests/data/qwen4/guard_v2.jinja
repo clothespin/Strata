@@ -1,0 +1,56 @@
+{#- Loop guard v2 (not part of the stock Qwen4 template).
+    Qwen4 copies the short lines that end its previous thinking blocks, so a replayed block that has started to
+    repeat itself makes the next block loop, and a long run of such blocks keeps the loop alive for hundreds of
+    turns. guard_thinking stops that feedback in the replay, in message order only (the rendering of a message
+    depends on it and the messages before it, so the cached prompt prefix stays stable):
+      * inside a block, a paragraph that repeats (one line, at most 30 words, with a letter; case ignored) is
+        dropped; at the second repeat the block is a loop: it is cut back to where the loop's cycle began (the
+        first occurrence of the paragraph that repeated), and the short lines that end the kept part (the loop's
+        seed) are dropped too, so a replayed block never ends on one cycle of its own loop;
+      * across blocks, a short line (one line, at most 8 words, with a letter) that an earlier replayed block
+        already holds is not replayed again, so filler like "Let me do it." appears once in the whole replay.
+    Healthy blocks lose only repeated filler. Pass trim_repeated_thinking=false to turn it off.
+    Keys are kept in strings delimited by \x1f, because a list lookup per paragraph is too slow on long histories. -#}
+{%- macro guard_thinking(reasoning, lg) -%}
+    {%- set blk = namespace(seen='\x1f', repeats=0, kept=[], keys=[], done=false, cut=0) -%}
+    {%- for para in reasoning.split('\n\n') -%}
+        {%- if not blk.done -%}
+            {%- set key = para | trim | lower -%}
+            {%- set n_words = key.split() | length -%}
+            {%- set line = ('\n' not in key) and ('\x1f' not in key) and (key != (key | upper)) -%}
+            {%- set medium = line and n_words <= 30 -%}
+            {%- set short = line and n_words <= 8 -%}
+            {%- set tag = '\x1f' ~ key ~ '\x1f' -%}
+            {%- if medium and tag in blk.seen -%}
+                {%- set blk.repeats = blk.repeats + 1 -%}
+                {%- if blk.repeats >= 2 -%}
+                    {%- set blk.done = true -%}
+                    {%- set blk.cut = blk.keys.index(key) if key in blk.keys else (blk.kept | length) -%}
+                {%- endif -%}
+            {%- elif short and tag in lg.seen -%}
+                {#- filler an earlier block already replayed: drop it -#}
+            {%- else -%}
+                {%- if medium -%}
+                    {%- set blk.seen = blk.seen ~ key ~ '\x1f' -%}
+                {%- endif -%}
+                {%- if short -%}
+                    {%- set lg.seen = lg.seen ~ key ~ '\x1f' -%}
+                {%- endif -%}
+                {%- set blk.kept = blk.kept + [para] -%}
+                {%- set blk.keys = blk.keys + [key] -%}
+            {%- endif -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if blk.done -%}
+        {%- set tail = namespace(last=-1) -%}
+        {%- for para in blk.kept[:blk.cut] -%}
+            {%- set k = para | trim -%}
+            {%- if ('\n' in k) or ((k.split() | length) > 8) -%}
+                {%- set tail.last = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- blk.kept[:tail.last + 1] | join('\n\n') -}}
+    {%- else -%}
+        {{- blk.kept | join('\n\n') -}}
+    {%- endif -%}
+{%- endmacro -%}

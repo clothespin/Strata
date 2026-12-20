@@ -32,6 +32,15 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
+def delimiter_ids(tok) -> frozenset[int]:
+    """The ids of the tokens that are `</think>`, `<tool_call>` and `</tool_call>` (control tokens in the pack's vocabulary: the output parser reads those, by id, as the
+    delimiters; the same words spelled by text tokens are text).  The tokenizer's own table when it has one, else the ids of the pack."""
+    table = getattr(tok, "special_tokens", None)
+    if table:
+        return frozenset(table[t] for t in ("</think>", "<tool_call>", "</tool_call>") if t in table)
+    return frozenset((THINK_END_ID, TOOL_CALL_ID, TOOL_CALL_END_ID))
+
+
 def is_qwen4_template(source: str) -> bool:
     """True for the Qwen4 template: the effort header and the Qwen3-coder tool-call form together."""
     return SIGNATURE in source and "<function={function-name}>" in source
