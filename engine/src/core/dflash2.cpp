@@ -1401,7 +1401,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
-    if (src.device_ != device_ || src.L_ != L_ || src.N_ != N_ || src.NKV_ != NKV_ || src.taps_ != taps_ || src.ring_bf16_ != ring_bf16_) { err = "dflash2: the two drafters are not alike"; return false; }
+    if (src.device_ != device_ || src.L_ != L_ || src.N_ != N_ || src.NH_ != NH_ || src.NKV_ != NKV_ || src.taps_ != taps_ || src.ring_bf16_ != ring_bf16_) { err = "dflash2: the two drafters are not alike"; return false; }
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     src.spec_ctx_cancel();
     spec_ctx_cancel();
@@ -1949,6 +1949,25 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
     epoch_ = src.epoch_;
     ring_hi_ = src.ring_hi_;
     have_ctx_ = src.have_ctx_;
+}
+
+bool Dflash2Drafter::flush_deferred(std::string& err) {
+    if (!has_deferred()) return true;
+    if (!catch_up(dpend_hi_, err)) return false;   // [lo, hi): the held run, through context() as a spare-row catch-up would
+    clear_deferred();
+    return true;
+}
+
+void Dflash2Drafter::stash_unless_continued(Dflash2Drafter& into, const Dflash2Drafter& next) {
+    if (!log_on_ || !into.log_on_ || cur_.hist.size() < 128 || cur_.chunks.empty()) return;
+    const std::vector<int32_t>& a = cur_.hist;
+    const std::vector<int32_t>& b = next.cur_.hist;
+    const size_t m = std::min(a.size(), b.size());
+    if (std::equal(a.begin(), a.begin() + (std::ptrdiff_t) m, b.begin())) return;   // one continues the other: the same conversation, nothing is lost
+    Lineage copy;   // the chunks are shared copy-on-write, so this copies the token history only
+    copy.hist = cur_.hist;
+    copy.chunks = cur_.chunks;
+    into.stash_push(std::move(copy));
 }
 
 void Dflash2Drafter::invalidate_ring() {

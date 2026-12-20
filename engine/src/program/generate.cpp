@@ -345,6 +345,22 @@ void dense_take_back();
 #include <unordered_set>
 #include <vector>
 
+namespace {
+// --draft dflash2's lookup hybrid on CUDA (the series' card rule, cards_sm86 below): a suffix match of >= 12 tokens defers the DFlash2 draft and the round takes the lookup window
+// (spec/window_rule.hpp skip_draft_for_lookup; STRATA_DF2_LOOKUP_SKIP=0 turns it off).  Measured only on sm_86 with the q4_lite build's
+// STRATA_Q4_OPT on (rent3090, 350 W, greedy, 3 rounds): elsewhere 0, today's DFlash2.  The target's verify is unchanged; only which
+// drafter proposes a round changes.
+inline bool g_df2_cards_sm86 = false;   // cards_sm86 (main's card rule: every visible card 8.6 and STRATA_SM86_PERF not 0), set once at startup
+inline int df2_skip_default() {
+#if defined(STRATA_GPU_METAL)
+    return 8;
+#else
+    static const int v = g_df2_cards_sm86 && strata::core::q4_opt_enabled() ? 12 : 0;
+    return v;
+#endif
+}
+}  // namespace
+
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
 // equivalence test (DF-08).  Nothing runs without the variable.
@@ -1377,6 +1393,7 @@ struct Options {
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
     int64_t spec_long_ctx = 0;   ///< ONE-ENG: a request whose prompt has this many tokens or more drafts one token (a window of 2) whatever --spec K says; 0 = off
+    bool spec_min_p_set = false;   ///< --spec-min-p given (the Qwen4 sm_86 default below applies only when it is not)
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -1494,6 +1511,8 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
+    int lookup_long_match = -1;  ///< --lookup-long-match M: a lookup match of >= M tokens takes the widest window it fills (0 = off; -1 = not given: 8 on the
+                                 ///< Qwen4 wide build, see below; DraftPolicy::set_long_match)
     /// --lookup-max-t N (-1 = not given: 12 on a build whose windows hold 8 rows, one GPU, no batch / DFlash2 / lookup chain, owner decision
     /// 11-01 for #4040; 0 = off, the --spec + 2 rule): prompt-lookup windows up to N tokens (<= kVerifyLongT) while
     /// the MTP keeps its --spec windows.  A copy-heavy turn (an edit that rewrites a file) accepts nearly every lookup
@@ -1697,18 +1716,23 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
-                 "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, not Metal; 0 = off);\n"
+                 "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, 16 for Qwen4 on sm_86 16-row builds, not Metal; 0 = off);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
-                 "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N)\n"
+                 "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N; 8,16 for Qwen4 on sm_86 16-row builds)\n"
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
-                 "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "                       (setup writes 0.5, also the default for Qwen4 on sm_86 cards; --calibrate measures it on this PC,\n"
+                 "                       see docs/DETAILS.md)\n"
                  "  --spec-long-ctx N    a request whose prompt has N tokens or more drafts one token per check whatever\n"
                  "                       --spec says (a deeper window pays at a short context, costs at a long one); 0 = off\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
+                 "  --lookup-long-match M a lookup match of >= M tokens, while the lookup acceptance rate is >= 0.9, takes the\n"
+                 "                       widest window its proposal fills,\n"
+                 "                       not the cost model's pick (0 = off; default 8 on the Qwen4 16-row build with 16-token lookup windows,\n"
+                 "                       off elsewhere; repeatable windows on edits)\n"
                  "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
@@ -4694,7 +4718,7 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
-        else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--spec-min-p") { o.spec_min_p = std::atof(next("--spec-min-p")); o.spec_min_p_set = true; }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -4772,6 +4796,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
+        else if (a == "--lookup-long-match") o.lookup_long_match = std::max(0, std::atoi(next("--lookup-long-match")));
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (v != "pooled" && v != "stream") {
@@ -5169,6 +5194,7 @@ int main(int argc, char** argv) {
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
     bool auto_device_hits_env = false;
     (void) auto_device_hits_env;
+    [[maybe_unused]] bool cards_sm86 = false;   // every visible card is compute capability 8.6 and STRATA_SM86_PERF is not 0: the measured card of the Qwen4 draft defaults
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -5233,6 +5259,9 @@ int main(int argc, char** argv) {
                     auto_device_hits_env = (dh_after != nullptr && std::atoi(dh_after) != 0);
                 }
                 strata::core::apply_spec_adapt_default(m0, n0);
+                const char* s86 = std::getenv("STRATA_SM86_PERF");
+                cards_sm86 = m0 == 8 && n0 == 6 && !(s86 != nullptr && s86[0] == '0');
+                g_df2_cards_sm86 = cards_sm86;
             } else if (nd > 1) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start, {});
@@ -6038,6 +6067,21 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft dflash2 on the measured card (every card sm_86, STRATA_SM86_PERF not 0; the q4_lite build, STRATA_Q4_OPT not 0): --spec 4 drafts up to 7
+    // tokens, as --spec 7 would, unless --draft-cap is given (orchestrator #668).  Home 3090 at 350 W, rebase 43ad8861e, UD-IQ4_XS, greedy, 3 rotated
+    // rounds, --spec 4 -> 7: code 355.4 -> 380.2 (+7.0%), prose 252.7 -> 255.2 (+1.0%), rename 726.8 -> 723.5 (-0.5%), refactor 491.4 -> 503.3 (+2.4%).
+    // Draft policy only (the target's greedy output is still its own argmax); STRATA_DF2_SPEC7=0 keeps --spec 4.  Placed before the lookup widening
+    // below, which keeps the drafter's window in mtp_max_t, so the run is exactly the --spec 7 one.
+#ifdef STRATA_Q4_OPT
+    if (o.draft == "dflash2" && o.draft_cap == 0 && o.spec == 4 && cards_sm86 && strata::core::q4_opt_enabled()) {
+        const char* v = std::getenv("STRATA_DF2_SPEC7");
+        if (v == nullptr || v[0] != '0') {
+            std::fprintf(stderr, "strata generate: --draft dflash2: drafts up to 7 tokens on this card (--spec 4 measured slower here; "
+                                 "STRATA_DF2_SPEC7=0 or --draft-cap N keeps 4)\n");
+            o.spec = 7;
+        }
+    }
+#endif
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -6087,6 +6131,19 @@ int main(int argc, char** argv) {
         ld.metal_build = !strata::core::kqp_metal_enabled();
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+#ifdef STRATA_Q4_OPT
+        // Qwen4 on the 16-row build, every card sm_86 (the measured card; STRATA_SM86_PERF=0 keeps them off): lookup windows of 8 or 16
+        // tokens beside the MTP's (with --lookup-long-match's default 8 below).  On a 3090 at 350 W: rename edit 422.7 (upstream) ->
+        // 528.7 tok/s, refactor 346.9 -> 419.8; code and prose have no long matches (window choice unchanged there).  Drafts only: quality
+        // per the speculation rule (quant_quality identical to upstream's drafted configs).  --lookup-max-t 0 turns it off.  With --draft dflash2
+        // too (rename edit 416 -> 528 tok/s on the rental 3090 with them; a lookup window longer than the block enters the drafter as context
+        // first, Dflash2Drafter::draft_launch); --draft auto (serve, both drafters) keeps the old rule: not measured.
+        if (!env_off && cards_sm86 && strata::core::q4_opt_enabled() && strata::kernels::kVerifyMaxT >= 16 && o.suffix_draft > 0 &&
+            o.spec >= 2 && !multi_gpu && o.layer_split.empty() && o.batch <= 1 && !o.draft_auto && o.lookup_chain == 0) {
+            o.lookup_max_t = 16;
+            if (o.lookup_sizes.empty()) o.lookup_sizes = "8,16";
+        }
+#endif
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
@@ -6137,6 +6194,23 @@ int main(int argc, char** argv) {
                      o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
     }
+#endif
+    // --lookup-long-match not given: 8 on the Qwen4 (q4_lite, STRATA_Q4_OPT) build whose windows hold 16 rows, on sm_86 cards (the measured
+    // ones; STRATA_SM86_PERF=0 keeps them off), when lookup windows of 16 are on; off elsewhere (the flag still works there).  The cost model picks between T8 and T16 on edits from live round times, a near tie that flips between runs; a match of
+    // >= 8 tokens at lookup acceptance >= 0.9 takes the widest window instead (rename edit 441 -> 513 tok/s, refactor edit 377 -> 403,
+    // code / prose unchanged: no such matches).  Drafts only: quality per the speculation rule (quant_quality identical to the drafted
+    // default; plain decode untouched).  --lookup-long-match 0 turns it off.
+    if (o.lookup_long_match < 0) {
+        o.lookup_long_match = 0;
+#ifdef STRATA_Q4_OPT
+        if (cards_sm86 && strata::core::q4_opt_enabled() && strata::kernels::kVerifyMaxT >= 16 && o.lookup_max_t >= 16 && o.suffix_draft > 0)
+            o.lookup_long_match = 8;
+#endif
+    }
+    // --spec-min-p not given: 0.50 for the MTP drafter on the Qwen4 build on sm_86 cards (what setup writes; 0.35 measured 3-5% slower on
+    // code and edits on a 3090, prose even, 0.20 slower still).  Drafts only (speculation rule); elsewhere the default stays 0.
+#ifdef STRATA_Q4_OPT
+    if (!o.spec_min_p_set && cards_sm86 && strata::core::q4_opt_enabled() && !o.mtp.empty()) o.spec_min_p = 0.5;
 #endif
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
@@ -21923,6 +21997,7 @@ int main(int argc, char** argv) {
                 return k;
             });
         { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
+        if (o.lookup_long_match > 0) policy.set_long_match(o.lookup_long_match);
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
@@ -23044,6 +23119,9 @@ int main(int argc, char** argv) {
                 if (df2_lease_cap > 0 && strata::program::batch_groups::df2_batch_backoff(active_now, batch_df2_max_active)) {
                     bs[(size_t) b].df2_skipped = true;
                 } else if (auto* dp = df2_acquire_lease(b)) {
+                    // (the conversation the slot held, if another one: its rows replayed and its lineage parked in the solo drafter's stash first)
+                    if (!dp->flush_deferred(e)) return false;
+                    dp->stash_unless_continued(df2, df2);
                     if (!dp->copy_state_from(df2, e)) return false;
                     bs[(size_t) b].df2_skipped = false;
                 } else {
@@ -23178,8 +23256,11 @@ int main(int argc, char** argv) {
                 auto* dp = df2_for_slot(b);
                 if (bs[(size_t) b].df2_skipped || dp == nullptr) {
                     df2.discard_live();   // slot skipped DF2 taps during high-batch backoff or released lease: drop live ring, keep parked stash
-                } else if (!df2.copy_state_from(*dp, e)) {
-                    return false;   // a returning solo request goes on from the slot's ring
+                } else {
+                    // the rows the slot held back go into its log first (a reply that ended in the slot), and the conversation the solo drafter held is parked
+                    if (!dp->flush_deferred(e)) return false;
+                    df2.stash_unless_continued(df2, *dp);
+                    if (!df2.copy_state_from(*dp, e)) return false;   // a returning solo request goes on from the slot's ring
                 }
 #endif
             } else
@@ -24714,6 +24795,7 @@ int main(int argc, char** argv) {
                     meter.start(sl.req_gen, linear_source, b);
                     meter.totals.observe(nrow[t], keep[b]);
                 }
+                int committed = keep[b];   // rows of this window the slot keeps: fewer when its reply ends inside the window
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -24733,6 +24815,7 @@ int main(int argc, char** argv) {
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        committed = j + 1;
                         if (sl.cached) sl.cached_tick = ++slot_cache_clock;
                         if (bucket_graph && batch_on()) {
                             prepare_finished_pad(b);
@@ -24764,6 +24847,22 @@ int main(int argc, char** argv) {
                         df2_backoff, sl.df2_skipped, *dp_tap))) {
                     if (dp_tap == nullptr) sl.df2_skipped = true;
                     sl.draft_ready = false;
+                } else if (batch_df2 && !sl.active && committed > 0) {
+                    // The reply ended in this window: its committed rows still belong to the conversation the slot keeps.  Without them the drafter's
+                    // history stops short of it, and the next turn (in this slot, or after the hand-off to solo) finds no lineage that covers its
+                    // prefix and starts the drafter cold.  The tokens go into the history now; the rows' taps wait on the host, and the hand-off's
+                    // flush_deferred (or the next spare-row catch-up) writes them into the ring and its log.
+                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    d.note_rows(tok + first[t], committed, pos[first[t]]);
+                    if (d.has_deferred() && d.deferred_hi() != pos[first[t]] && !d.catch_up(d.deferred_hi(), err)) {
+                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
+                    float* dst = d.defer_rows(pos[first[t]], committed, err);
+                    if (dst == nullptr || !ver.gather_taps_host(dst, first[t], committed, err)) {
+                        std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                        return false;
+                    }
                 } else if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
@@ -33383,7 +33482,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+            const int df2_skip_min = strata::spec::df2_lookup_skip_min(df2_skip_default());
 #endif
             const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
             bool df2_deferred = false;
@@ -37959,6 +38058,7 @@ int main(int argc, char** argv) {
                 return k;
             });
         { const auto lm_ = lookup_size_mask(o); policy.set_sizes(lm_.lo, lm_.hi); }
+        if (o.lookup_long_match > 0) policy.set_long_match(o.lookup_long_match);
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         DraftControl standalone_control;
@@ -38032,7 +38132,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+        const int df2_skip_min = strata::spec::df2_lookup_skip_min(df2_skip_default());
 #endif
         const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
         bool df2_deferred = false;
