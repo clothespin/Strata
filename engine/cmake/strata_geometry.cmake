@@ -35,8 +35,20 @@ endif()
 
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
+#
+# FORK (Ian, 2026-12-05): STRATA_LOOP turns the same macro on for any geometry, for a Flash-Next shape carrying alesha-pro's
+# Looped Qwen3.8-Flash-Next adapter (docs/LOOPED_ADAPTER.md, feat/looped-qwen4exp): with the gate alone, a -DSTRATA_GEOMETRY=flash_next
+# engine does not parse --loop-adapter at all ("unknown argument", engine exits at start).
+#
+# Default: OFF everywhere (Ian, 2026-12-06). With it compiled in and the adapter in use, the production Flash-Next engine ran its
+# streams into reasoning loops (the owner's observation, not a measured benchmark); a build that wants the adapter says
+# -DSTRATA_LOOP=ON once. The adapter stays opt-in at run time either way: without --loop-adapter the engine runs the stock forward
+# path. Metal needs nothing here: engine/metal/CMakeLists.txt:20-21 forces STRATA_WITH_LOOP_BUILD off and removes the definition
+# after including this file. A build folder configured while the default was ON keeps its cached ON until its configure line says
+# -DSTRATA_LOOP=OFF.
+option(STRATA_LOOP "compile the looped-core adapter (--loop-adapter) into this build whatever STRATA_GEOMETRY says" OFF)
 set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if((NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite") OR STRATA_LOOP)
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
