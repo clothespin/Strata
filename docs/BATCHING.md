@@ -47,7 +47,17 @@ asked, with a note when it is more than setup would recommend.
 
 With MTP (`--mtp` and `--spec`), `--batch-mtp` (in the config's `args`, or `STRATA_BATCH_MTP=1` in the server's
 environment) lets each batch slot verify one MTP proposal per window. It is opt-in; without it the batch behaviour
-described below is exactly the one without MTP. It needs VRAM per slot for the draft state and buffers, so check the
+described below is exactly the one without MTP.
+
+On an RTX 30xx card (one GPU, the q4_lite build, `--mtp`), a server with 2 or more slots does a lighter form by default:
+a window carries an MTP proposal for each slot only while at most 2 requests are running, and plain rows when more run.
+A proposal row costs about as much as another request's row, and only about two in three are taken, so it pays only
+when the window has rows to spare. Only 2 drafters are made, so the expert cache keeps its room.
+`STRATA_BATCH_MTP_SLOTS=N` changes the 2, `STRATA_BATCH_MTP=0` turns it off.
+
+> **Measured on:** RTX 3090 (rental), Qwen4-35B-A3B UD-IQ4_XS, 8 slots of 32K, MTP `--spec 4`, greedy, 512 new tokens
+> per request, total tok/s, two runs per arm, off / on: 2 requests 241-257 / 296-301 (+19%); 3 requests 305-317 /
+> 313-315; 4 requests 346-350 / 352-353; 8 requests 403-404 / 402-404. It needs VRAM per slot for the draft state and buffers, so check the
 engine's free-memory log before using it on a smaller card. If it cannot run (one slot, no `--mtp`, a layer split with
 `--batch-groups` above 1 or with helper-GPU expert caches or `--remote-expert-opt`, a layer split with two stages on one
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4
@@ -187,6 +197,34 @@ the server's own session and every slot's pinned K/V must stay within 75 % of th
 at 99 of 125.6 GiB), or setup stays at one at a time and says how much RAM each request would pin. Measured on 125.6 GiB with IQ3_S at 1M: 8 slots stopped the
 engine (pinning refused at 99 GiB), 4 slots started with 8 GiB free and half the arena unpinned, and every request
 ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked either way.
+
+### Slots of different sizes (`--slot-context`, opt-in)
+
+Every slot is carved at `--max-context` unless `--slot-context A,B,..` gives each its own size, in slot order (cells;
+`512k` and `256k` are accepted; a slot with no entry gets `--max-context`, the most any slot may have, because a
+conversation is read on the main session and then copied into its slot).  A slot's VRAM and, with KV streaming, its
+pinned RAM are linear in its cells, so one long slot beside shorter ones costs what fewer full-size slots would:
+
+```
+"parallel": 3,
+"args": [ ..., "--max-context", "524288", "--slot-context", "524288,262144,262144" ]
+```
+
+The engine says the sizes in its INFO line (`slot_context=524288,262144,262144`) and the server uses them:
+
+- a request is offered only the slots that hold its prompt plus `STRATA_SLOT_FIT_HEADROOM` tokens of its reply
+  (default 16384, at most its `max_tokens`); of those, the smallest is taken first, so the long slot stays free for
+  the conversations only it can hold (what a smaller slot held is parked before it is overwritten);
+- a request that fits no free slot waits for one that it fits, as for a busy slot; one too long for every slot asks
+  only for the largest;
+- a reply that reaches the end of a slot smaller than `--max-context` ends there with `BDONE <slot> <n> grow`, and the
+  server carries the request on, from the conversation that slot holds, in a larger slot or on the solo path; the
+  client gets the whole reply.  From the largest slot it ends as `length`, as before;
+- `GET /slots` and `/metrics` give each slot's own `n_ctx`.
+
+Without `--slot-context` nothing changes.  A BGEN whose prompt does not fit its slot is refused with `ERR BGEN: ...`
+(the server then tries another slot), and a coalesced read (`BCO`) or a `BYIELD` that would not fit its slot is not
+taken.
 
 ## How the server uses the slots
 
