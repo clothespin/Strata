@@ -203,16 +203,9 @@ class GpuLists(unittest.TestCase):
 
     def test_wheels_hold_one_family(self):
         with tempfile.TemporaryDirectory() as d:        # no system ROCm there: the wheels would be needed
-            old = setup.os.environ.get("ROCM_PATH")
-            setup.os.environ["ROCM_PATH"] = d
-            try:
+            with mock.patch.dict(setup.os.environ, {"ROCM_PATH": d, "PATH": d}):
                 with self.assertRaises(SystemExit):
                     setup.rocm_root(["gfx1100", "gfx1201"])
-            finally:
-                if old is None:
-                    del setup.os.environ["ROCM_PATH"]
-                else:
-                    setup.os.environ["ROCM_PATH"] = old
 
     def test_runtime_only_system_rocm_falls_back_to_the_wheels(self):
         """#446: a system ROCm 7 with hipcc and libhipblas but no HIP development files (no hip-lang CMake package, no
@@ -829,8 +822,8 @@ class RocmSplitLayout(unittest.TestCase):
 
     def env(self, **kw):
         env = {k: v for k, v in setup.os.environ.items() if k not in ("ROCM_PATH",)}
+        env["PATH"] = str(self._empty_bin)             # no host hipcc on PATH unless a test puts one there
         env.update(kw)
-        env.setdefault("PATH", str(self._empty_bin))   # no hipcc on PATH unless a test puts one there
         return mock.patch.dict(setup.os.environ, env, clear=True)
 
     def setUp(self):
@@ -861,10 +854,10 @@ class RocmSplitLayout(unittest.TestCase):
         self.assertEqual(dirs, [str(usr / "lib64")])
 
     def test_hipcc_on_path_without_rocm_path(self):
-        """No ROCM_PATH at all (a distro package install): the hipcc on PATH names the prefix."""
+        """A distro package install with hipcc on PATH and no usable ROCM_PATH names the prefix."""
         base = Path(self._tmp.name) / "nopath"
         usr = self.prefix(base / "usr")
-        with self.env(PATH=str(usr / "bin")):
+        with self.env(PATH=str(usr / "bin"), ROCM_PATH=str(base / "no-rocm")):
             root, dirs = setup.rocm_root(["gfx1100"])
         self.assertEqual(root, usr)
         self.assertEqual(dirs, [str(usr / "lib64")])

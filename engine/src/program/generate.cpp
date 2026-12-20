@@ -4107,6 +4107,21 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
     std::fflush(stdout);
     std::_Exit(3);
 }
+// The runtime's sticky-error words, shared with every error line that already carries the text (a verifier reports
+// "verify: layer N never rang (an illegal memory access was encountered)" when cudaStreamQuery/response raised it on
+// a stream, where the host thread's cudaPeekAtLastError() can be empty).  Case-insensitive: HIP and SYCL spell it
+// differently on different drivers.
+static bool gpu_error_text_is_fatal(const std::string& text) {
+    std::string s = text;
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+                                       "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+                                       "device-side assert"};
+    for (const char* w : gone)
+        if (s.find(w) != std::string::npos) return true;
+    return false;
+}
 static void exit_if_gpu_fatal(const std::string& err) {
     static const long inject = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_INJECT_FATAL"); return v != nullptr ? std::atol(v) : 0L; }();
     static long windows = 0;
@@ -4129,15 +4144,18 @@ static void exit_if_gpu_fatal(const std::string& err) {
         return false;
     };
     const cudaError_t sticky = cudaPeekAtLastError();
-    if (sticky != cudaSuccess) {
-        // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
-        const std::string text = cudaGetErrorString(sticky);
-        if (has_fatal_phrase(text)) exit_gpu_fatal(err.empty() ? text : err);
-    }
+    const std::string sticky_text = sticky != cudaSuccess ? std::string(cudaGetErrorString(sticky)) : std::string();
+    // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
     // #10775: even when an upstream error path already consumed the sticky runtime status (e.g. after WDDM VRAM
     // eviction), a fatal CUDA/WDDM phrase in `err` means the device context is poisoned and must exit cleanly so the
     // server restarts it rather than hanging half-open.
-    if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
+    if (gpu_error_text_is_fatal(err) || gpu_error_text_is_fatal(sticky_text)
+        || has_fatal_phrase(sticky_text) || (!err.empty() && has_fatal_phrase(err)))
+        exit_gpu_fatal(!err.empty() ? err : (sticky_text.empty() ? std::string("unknown GPU error") : sticky_text));
+}
+static void report_engine_err(const std::string& err) {
+    exit_if_gpu_fatal(err);
+    std::printf("ERR %s\n", err.c_str());
 }
 
 namespace {
@@ -24305,6 +24323,7 @@ int main(int argc, char** argv) {
             int skv_retries = 0;
             bool allow_fixed = true;
             bool skv_no_drafts = false;
+            int nf_retry = 0;
         retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -24360,6 +24379,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (!ok) {
+                        exit_if_gpu_fatal(err);
                         std::printf("ERR batch MTP slot %d: the catch-up failed: %s\n", (int) b, err.c_str());
                         return false;
                     }
@@ -25264,8 +25284,26 @@ int main(int argc, char** argv) {
                     strata::core::progress().busy.store(was_busy);
                     goto retry_batch_df2;
                 }
-                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                report_engine_err(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
+            }
+            // #879 robustness: a transient GPU glitch (overclock, marginal memory) can put a NaN/inf in one window.
+            // The session state is only changed by commit_slot_prefixes below, so retry this window once from the
+            // same pre-window state before accepting that the cache itself is poisoned and dropping it.
+            {
+                int nf_t = -1;
+                for (int t = 0; t < S; ++t)
+                    if (ver.nonfinite_in(t)) { nf_t = t; break; }
+                if (nf_t >= 0 && nf_retry == 0) {
+                    ++nf_retry;
+                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: retrying this window once before dropping cached state\n",
+                                 rows[nf_t], (long long) pos[nf_t]);
+                    std::fflush(stderr);
+                    err.clear();
+                    next_slot = saved_next_slot;
+                    strata::core::progress().busy.store(was_busy);
+                    goto retry_batch_df2;
+                }
             }
             if (bm_adapt && bm_keep) {
                 // on the verifier's own stream: whatever writes the rows next (the next window, or a prompt read between windows, which
@@ -25339,7 +25377,7 @@ int main(int argc, char** argv) {
             const bool async_commit_active = need_prefix_commit && batch_async_commit;
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
                                       : (need_prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return false;
             }
             struct BatchCommitGuard {
@@ -25515,11 +25553,13 @@ int main(int argc, char** argv) {
                     strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     d.note_rows(tok + first[t], committed, pos[first[t]]);
                     if (d.has_deferred() && d.deferred_hi() != pos[first[t]] && !d.catch_up(d.deferred_hi(), err)) {
+                        exit_if_gpu_fatal(err);
                         std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                         return false;
                     }
                     float* dst = d.defer_rows(pos[first[t]], committed, err);
                     if (dst == nullptr || !ver.gather_taps_host(dst, first[t], committed, err)) {
+                        exit_if_gpu_fatal(err);
                         std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                         return false;
                     }
@@ -25541,6 +25581,7 @@ int main(int argc, char** argv) {
                     if (!skip_df2_for_sfx && (nrow[t] > 1 || !batch_df2_defer)) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
+                            exit_if_gpu_fatal(err);
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
@@ -25550,6 +25591,7 @@ int main(int argc, char** argv) {
                         } else {
                             if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
                                 !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
+                                exit_if_gpu_fatal(err);
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                                 return false;
                             }
@@ -25561,6 +25603,7 @@ int main(int argc, char** argv) {
                         const int64_t p0 = pos[first[t]];
                         if (d.has_deferred() && d.deferred_count() + kp > 2000) {
                             if (!d.catch_up(p0, err)) {
+                                exit_if_gpu_fatal(err);
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                                 return false;
                             }
@@ -25571,6 +25614,7 @@ int main(int argc, char** argv) {
                             const int part = std::min(kp - done, strata::core::Dflash2Drafter::TapRing::span(p0 + done));
                             float* dst = d.defer_rows(p0 + done, part, err, true);
                             if (!dst || !ver.gather_taps_host(dst, first[t] + done, part, err)) {
+                                exit_if_gpu_fatal(err);
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                                 return false;
                             }
@@ -25617,6 +25661,7 @@ int main(int argc, char** argv) {
                                             nrow[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                             slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                             (!do_draft() && !mtp_batch_oom_recover(b, (int64_t) nrow[t] + 2, do_draft, mtp_skip))) {
+                            exit_if_gpu_fatal(err);
                             std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                             return false;
                         }
@@ -25708,6 +25753,7 @@ int main(int argc, char** argv) {
                 auto* dp = df2_for_slot(b);
                 if (dp == nullptr) continue;
                 if (!dp->draft_finish(dd, pp, err)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                     return false;
                 }
@@ -25777,6 +25823,7 @@ int main(int argc, char** argv) {
                                 bool fused_skip = false;
                                 auto do_fused = [&]() { return mtp.draft_slots(items.data(), (int) items.size(), err, next_extra); };
                                 if (!do_fused() && !mtp_batch_oom_recover(-1, (int64_t) (2 * items.size() + 2), do_fused, fused_skip)) {
+                                    exit_if_gpu_fatal(err);
                                     std::printf("ERR batch MTP fused: %s\n", err.c_str());
                                     return false;
                                 }
@@ -25803,6 +25850,7 @@ int main(int argc, char** argv) {
                                                         pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                                         slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
                                         (!do_draft() && !mtp_batch_oom_recover(pm.b, (int64_t) pm.nrow + 2, do_draft, mtp_skip))) {
+                                        exit_if_gpu_fatal(err);
                                         std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
                                         return false;
                                     }
@@ -25887,7 +25935,7 @@ int main(int argc, char** argv) {
             if (batch_commit_guard.pending) {
                 batch_commit_guard.pending = false;
                 if (!ver.commit_slot_prefixes_wait(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return false;
                 }
                 bt_commit += msd(w3, Clock::now());
@@ -26345,7 +26393,7 @@ int main(int argc, char** argv) {
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
             for (int k = 0; k < n_pipe && !G.forced; ++k)
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return false;
                 }
             for (const Blk& blk : blks) bs[(size_t) blk.b].commit_pending = true;
@@ -26490,6 +26538,7 @@ int main(int argc, char** argv) {
                         sl.draft_ready = false;
                         continue;
                     }
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR batch MTP slot %d: %s\n", blk.b,
                                 err.empty() ? "the proposal's chain did not start" : err.c_str());
                     return false;
@@ -26670,7 +26719,7 @@ int main(int argc, char** argv) {
                 const auto p4_p0 = p4.now();
                 const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
                 p4.polled(p4_p0);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r < 0) { report_engine_err(err); return false; }
                 if (r == 0) continue;
                 p4.done(k, gi);
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
@@ -27195,7 +27244,7 @@ int main(int argc, char** argv) {
                     // (with the doorbells on their own thread, a failure it set for a window that left this stage is
                     // not cleared unseen)
                     if (conc_serving && drive.d.failed) {
-                        std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
+                        report_engine_err(drive.d.fail ? drive.d.fail : "the expert pool failed");
                         return false;
                     }
                     drive.d.failed = false;
@@ -27254,7 +27303,7 @@ int main(int argc, char** argv) {
                         }
                         continue;
                     }
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return false;
                 }
                 if (batch_telemetry_enabled) stage_in_flight.launch(k, Clock::now());
@@ -27270,7 +27319,7 @@ int main(int argc, char** argv) {
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
                     for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
                     if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        report_engine_err(err);
                         return false;
                     }
                     for (int t = 0; t < G.S; ++t) bs[(size_t) G.rows[t]].commit_pending = true;
@@ -27288,7 +27337,7 @@ int main(int argc, char** argv) {
             if (pipe_skv_drain && !pipe_stages_busy()) {
                 if (!pipe_skv_recover()) return false;
             }
-            if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
+            if (drive.d.failed) { report_engine_err(drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             // STRATA_SLOT_READ: the turn checkpoints the slots' own reads have reached, with nothing in flight - the
             // save waits for each device, and a window in flight there may be waiting for this thread to serve its
             // CPU experts.  The slots' sessions are at their checkpoints: no window of theirs started since.
@@ -27681,7 +27730,7 @@ int main(int argc, char** argv) {
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
                 if (!ver.wait_commit(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return 1;
                 }
                 strata::core::SessionFileIdentity id;
@@ -28308,7 +28357,7 @@ int main(int argc, char** argv) {
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
             if (!ver.wait_commit(err) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(err))) {
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return 1;
             }
             if (batch_direct_slot && pmtp && !pmtp_settle()) return 1;
@@ -28369,10 +28418,10 @@ int main(int argc, char** argv) {
                 if (room_path != nullptr) {
                     // the ring goes back to the rule's count FIRST: nothing after this can stage into the lender's
                     // bytes, and the streams are idle before they are written over (a prompt pass reads them)
-                    if (!room_path->idle(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!room_path->idle(err)) { report_engine_err(err); return 1; }
                     room_path->set_ring_room_active(false);
                 }
-                if (!mtp.experts_reclaim(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (!mtp.experts_reclaim(err)) { report_engine_err(err); return 1; }
                 mtp_room_open = false;
                 std::fprintf(stderr, "strata serve: prompt room (%s): the drafter's experts are the decode's again in "
                                      "%.1f ms\n", why,
@@ -28648,7 +28697,7 @@ int main(int argc, char** argv) {
                     {   // the slot's drafter: its ring may hold cells past the checkpoint, from the reply it drafted for
                         const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
                         if (!slot_mtp[(size_t) b]->idle(err)) {
-                            std::printf("ERR %s\n", err.c_str());
+                            report_engine_err(err);
                             return 1;
                         }
                         if (from_ck) {
@@ -28662,7 +28711,7 @@ int main(int argc, char** argv) {
                     bs[(size_t) b].pad_ready = false;
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
-                        std::printf("ERR %s\n", err.c_str());
+                        report_engine_err(err);
                         return 1;
                     }
                     // its checkpoints up to there stay (prefixes of what it holds, so of this prompt); a longer one was
@@ -29362,7 +29411,7 @@ int main(int argc, char** argv) {
                 const bool blocked = conversations.guard_blocked();
                 conversations.unguard();
                 if (!parked_ok) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return 1;
                 }
                 if (blocked) {
@@ -29374,14 +29423,14 @@ int main(int argc, char** argv) {
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
                         incoming.emplace(conversations.take(at));
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        report_engine_err(err);
                         return 1;
                     }
                 }
             } else if ((!from_live || incoming || stream_pending || slot_source >= 0) && (!keep_branch || stream_pending) &&
                        !reply_replaced && park_worth &&
                        !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return 1;
             }
             if (batch_direct_slot) {
@@ -30454,16 +30503,32 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    bool rw_ok = false;
-                    if (batch_direct_slot) {
-                        int d_rows[strata::kernels::kVerifyMaxT] = {};
-                        int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
-                        for (int t = 0; t < T; ++t) { d_rows[t] = direct_slot; d_pos[t] = q + t; }
-                        rw_ok = ver.run_slot_rows(d_rows, T, win.data(), d_pos, win_pool_fn, win_pool_user, outw.data(), e);
-                    } else {
-                        rw_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e);
+                    bool win_ok = false;
+                    int nf_tries = 0;
+                    for (;;) {
+                        if (batch_direct_slot) {
+                            int d_rows[strata::kernels::kVerifyMaxT] = {};
+                            int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
+                            for (int t = 0; t < T; ++t) { d_rows[t] = direct_slot; d_pos[t] = q + t; }
+                            win_ok = ver.run_slot_rows(d_rows, T, win.data(), d_pos, win_pool_fn, win_pool_user, outw.data(), e);
+                        } else {
+                            win_ok = ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e);
+                        }
+                        if (!win_ok || drive.d.failed) break;
+                        if (nf_tries == 0 && ver.nonfinite_row() >= 0) {
+                            ++nf_tries;
+                            std::fprintf(stderr, "strata serve: non-finite logits (#879) in a prompt window at position %lld (row %d): retrying this window once before dropping cached state\n",
+                                         (long long) ver.nonfinite_pos(), ver.nonfinite_row());
+                            std::fflush(stderr);
+                            e.clear();
+                            drive.d.layers = 0;
+                            drive.d.experts = 0;
+                            drive.d.failed = false;
+                            continue;
+                        }
+                        break;
                     }
-                    if (!rw_ok || drive.d.failed) {
+                    if (!win_ok || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
@@ -32456,7 +32521,7 @@ int main(int argc, char** argv) {
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return 1;
             }
             ver.set_sampling(req_sp);
@@ -33415,6 +33480,9 @@ int main(int argc, char** argv) {
             static const bool chain_fixed = ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
             linear::Totals linear_gen;
+            // the same drafts by the window's source, for the DONE line's drafts_<kind>=<offered>:<accepted> (numbers only): 0 the MTP's,
+            // 1 a lookup's (the suffix drafter's, a learning stretch's filler rows included as in the totals), 2 DFlash2's
+            int64_t kind_offered[3] = {0, 0, 0}, kind_accepted[3] = {0, 0, 0};
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
             consumed.reserve((size_t) (n + max_new + S));
@@ -33492,7 +33560,7 @@ int main(int argc, char** argv) {
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < cap_now()) {
                 pl_ran = true;
                 if (!pl_prepare(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return 1;
                 }
                 struct PW {
@@ -34090,6 +34158,11 @@ int main(int argc, char** argv) {
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
+                    {
+                        const int kd = (A.sfx || A.lk) ? 1 : req_df2 ? 2 : 0;
+                        kind_offered[kd] += A.T - 1;
+                        kind_accepted[kd] += a;
+                    }
                     ++rounds;
                     if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                     ++dec_windows;
@@ -35075,7 +35148,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_WITH_LOOP
             if (req_la.loaded() && !pl_ran && !cancelled &&
                 !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return 1;
             }
 #endif
@@ -35145,19 +35218,19 @@ int main(int argc, char** argv) {
                         dfr_sam_fast_skip = false;
                         sfx_cached = false;   // sbuf now holds the SAM branch, not the cached lookup proposal
                         if (solo_df2_defer && n_stages == 1) {
-                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { report_engine_err(err); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
                             const int n1 = std::min(dfr_n, 2048 - off0);
                             float* dst1 = df2.defer_rows(dfr_pos, n1, err);
-                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { report_engine_err(err); return 1; }
                             if (n1 < dfr_n) {
                                 float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
-                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { report_engine_err(err); return 1; }
                             }
                             solo_dfr_cnt += dfr_n;
                         } else {
-                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (!flush_solo_df2(dfr_pos)) { report_engine_err(err); return 1; }
+                            if (!df2.context(tpd, dfr_n, dfr_pos, err)) { report_engine_err(err); return 1; }
                         }
                         if (srv_mtp_2br && use_mtp && !mtp.prefill(ver.final_R_all(), outv.data(), dfr_n, dfr_pos, err, true)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         strata::core::r9700_build_sam_only_tree32(dfr_anchor, dfr_sam_prop, srv_tree16);
@@ -35197,11 +35270,11 @@ int main(int argc, char** argv) {
                                 if (!df2.context(tpd, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             }
                         } else {
-                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (!flush_solo_df2(dfr_pos)) { report_engine_err(err); return 1; }
                             int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                             float pp[strata::core::Dflash2Drafter::kDrafts];
                             const Clock::time_point tb1_d0 = Clock::now();
-                            if (!df2.draft(tpd, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (!df2.draft(tpd, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { report_engine_err(err); return 1; }
                             tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
                             srv_have_tree = false;
                             if (srv_ubtree_req && df2.tree16_mode()) { df2.last_tree16(srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
@@ -35218,7 +35291,7 @@ int main(int argc, char** argv) {
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
                                                first_window, room, S_mtp, (int) ver.vocab(), (float) req_spec_min_p,
                                                active_mtp().spec_q(), drafts.data(), dprob.data(), sbuf.data(), sfx_match, err)) {
-                        std::printf("ERR %s\n", err.c_str()); return 1;
+                        report_engine_err(err); return 1;
                     }
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
@@ -35279,7 +35352,7 @@ int main(int argc, char** argv) {
                             }
                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
                                 const int t = graph_fits(T, p);
-                                if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (t < 0) { report_engine_err(err); return 1; }
                                 T = t;
                             }
                         } else if (k == 0 && dc_learning && req_draft_on && !probabilistic && !trace_nopick) {
@@ -35292,7 +35365,7 @@ int main(int argc, char** argv) {
                                 sfx_cached = false;
                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
                                     const int t = graph_fits(T, p);
-                                    if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                    if (t < 0) { report_engine_err(err); return 1; }
                                     T = t;
                                 }
                             }
@@ -35308,7 +35381,7 @@ int main(int argc, char** argv) {
                     T = dfr_T; from_sfx = true; sfx_pad = 0; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T, p);
-                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (t < 0) { report_engine_err(err); return 1; }
                         T = t;
                     }
                 }
@@ -35330,7 +35403,7 @@ int main(int argc, char** argv) {
                     }
                     if (chain_n > 0 && o.lookup_max_t > 0) {
                         const int t = graph_fits(T + chain_n, p);
-                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (t < 0) { report_engine_err(err); return 1; }
                         chain_n = std::max(0, t - T);
                     }
                 }
@@ -35625,7 +35698,7 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
-                if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (!keep_sync()) { report_engine_err(err); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -35843,48 +35916,66 @@ int main(int argc, char** argv) {
                 };
                 if(!reserve_gen()){std::printf("ERR serial draft reservation\n");return 1;}
                 bool run_ok = false;
-                const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
-                auto verify_direct = [&] {
-                    int d_rows[strata::kernels::kVerifyMaxT] = {};
-                    int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
-                    for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
-                    return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
-                };
-                if (indexed) {
-                    run_ok = verify_direct();
-                } else {
-                    run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
-                                            : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
-                }
-                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
-                       err.find("out of memory") != std::string::npos) {
-                    --T;
-                    T_mtp = std::min(T_mtp, T);
-                    chain_n = std::max(0, T - T_mtp);
-                    if (linear_on && !stage_gen()) {
-                        std::printf("ERR linear GEN retry window\n");
-                        return 1;
+                int nf_tries = 0;
+                for (;;) {
+                    const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
+                    auto verify_direct = [&] {
+                        int d_rows[strata::kernels::kVerifyMaxT] = {};
+                        int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
+                        for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
+                        return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
+                    };
+                    if (indexed) {
+                        run_ok = verify_direct();
+                    } else {
+                        run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
+                                                : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                     }
-                    df2_serve_win_cap = T;
-                    S_mtp = std::min(S_mtp, T);
-                    S_look = std::min(S_look, T);
-                    policy.disable(T + 1);
-                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
-                    err.clear();
-                    drive.d.layers = 0;
-                    drive.d.experts = 0;
-                    drive.d.failed = false;
-                    if (hist_n > 0) {
-                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
-                                                      hist_n, hist_stage.data());
-                        const strata::core::OnDevice on_h(hist_dev);
-                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice);
+                    while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                           err.find("out of memory") != std::string::npos) {
+                        --T;
+                        T_mtp = std::min(T_mtp, T);
+                        chain_n = std::max(0, T - T_mtp);
+                        if (linear_on && !stage_gen()) {
+                            std::printf("ERR linear GEN retry window\n");
+                            return 1;
+                        }
+                        df2_serve_win_cap = T;
+                        S_mtp = std::min(S_mtp, T);
+                        S_look = std::min(S_look, T);
+                        policy.disable(T + 1);
+                        std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
+                        err.clear();
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        if (hist_n > 0) {
+                            strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
+                                                          hist_n, hist_stage.data());
+                            const strata::core::OnDevice on_h(hist_dev);
+                            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice);
+                        }
+                        // A smaller target window still belongs to the same direct slot.
+                        if(!reserve_gen()){std::printf("ERR serial retry reservation\n");return 1;}
+                        run_ok = linear_on && indexed ? verify_direct()
+                                                      : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                     }
-                    // A smaller target window still belongs to the same direct slot.
-                    if(!reserve_gen()){std::printf("ERR serial retry reservation\n");return 1;}
-                    run_ok = linear_on && indexed ? verify_direct()
-                                                  : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                    if (!run_ok || drive.d.failed) break;
+                    // #879 robustness: retry a transient non-finite window once while the session is still at its
+                    // pre-window state (commit below is what would make the poison part of the cache).
+                    if (nf_tries == 0 && ver.nonfinite_row() >= 0) {
+                        ++nf_tries;
+                        std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): retrying this window once before dropping cached state\n",
+                                     first_window ? "first decode" : "decode", (long long) ver.nonfinite_pos(), ver.nonfinite_row());
+                        std::fflush(stderr);
+                        err.clear();
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        continue;
+                    }
+                    break;
                 }
                 if (!run_ok || drive.d.failed) {
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -35898,7 +35989,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    report_engine_err(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
@@ -36005,7 +36096,7 @@ int main(int argc, char** argv) {
                 if (!commit_ok) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
@@ -36034,12 +36125,12 @@ int main(int argc, char** argv) {
                                 finish = "length";
                                 break;
                             }
-                            std::printf("ERR %s\n", err.c_str());
+                            report_engine_err(err);
                             return 1;
                         }
                     } else {
                         if (adapt_thr.joinable()) adapt_thr.join();
-                        std::printf("ERR %s\n", err.c_str());
+                        report_engine_err(err);
                         return 1;
                     }
                 }
@@ -36067,10 +36158,10 @@ int main(int argc, char** argv) {
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
                         const float* tpk = df2_win_taps(a + 1, err);   // (a layer split gathers onto the drafter's card)
-                        if (tpk == nullptr || !df2.context_async(tpk, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (tpk == nullptr || !df2.context_async(tpk, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); report_engine_err(err); return 1; }
                         keep_pending = true;
                     } else if (use_mtp && !srv_hybrid_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); report_engine_err(err); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -36094,6 +36185,9 @@ int main(int argc, char** argv) {
                         }
                     }
 #endif
+                    const int kd = from_sfx ? 1 : req_df2 ? 2 : 0;
+                    kind_offered[kd] += T - 1;
+                    kind_accepted[kd] += a;
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
@@ -36157,9 +36251,9 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = ::strata::program::RuntimeConfig::value("STRATA_DF2_END_UPDATE") == nullptr || ::strata::program::RuntimeConfig::value("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
-                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); report_engine_err(err); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); report_engine_err(err); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(active_mtp(), gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -36260,7 +36354,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!drafted) {
-                    std::printf("ERR %s\n", err.c_str());
+                    report_engine_err(err);
                     return 1;
                 }
                 if (gated_proposal && !eos && !initial_round)
@@ -36344,7 +36438,7 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
-            if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            if (!keep_sync()) { report_engine_err(err); return 1; }
             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
@@ -36485,8 +36579,7 @@ int main(int argc, char** argv) {
             }
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!(batch_direct_slot ? ver.commit_slot_prefixes_wait(err) : ver.wait_commit(err))) {
-                exit_if_gpu_fatal(err);
-                std::printf("ERR %s\n", err.c_str());
+                report_engine_err(err);
                 return 1;
             }
             if (solo_shared_kv_oom) {
@@ -36741,6 +36834,8 @@ int main(int argc, char** argv) {
             //      chunk=<tokens> experts_streamed=<blobs>   (key=value, last: the first chunk of the request's longest
             //      batched segment, 0 when it read none; the expert blobs its prompt read copied host -> device on
             //      every stage - not the CPU share's, the stage helper's or a --peer-device peer's)
+            //      drafts_mtp=<offered>:<accepted> drafts_lookup=... drafts_dflash2=...   (key=value: [drafts offered] /
+            //      [drafts accepted] by the window's source; the three sum to them)
             char chain_txt[128] = "";
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
@@ -36768,14 +36863,16 @@ int main(int argc, char** argv) {
                 }
                 if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
                 std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                            "experts_streamed=%lld\n",
+                            "experts_streamed=%lld drafts_mtp=%lld:%lld drafts_lookup=%lld:%lld drafts_dflash2=%lld:%lld\n",
                             (long long) produced_n,
                             (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                             (long long) resume, (long long) req_hits, (long long) req_look,
                             (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                             (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                             (long long) req_offload, chain_txt, (long long) req_chunk,
-                            (long long) (sp.chain_experts_streamed() - streamed0));
+                            (long long) (sp.chain_experts_streamed() - streamed0),
+                            (long long) kind_offered[0], (long long) kind_accepted[0], (long long) kind_offered[1], (long long) kind_accepted[1],
+                            (long long) kind_offered[2], (long long) kind_accepted[2]);
                 std::fflush(stdout);
             };
             if (!clone_admission) publish_done();
@@ -36833,7 +36930,7 @@ int main(int argc, char** argv) {
                     bs[(size_t) admit_slot].pad_ready = false;
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
-                        std::printf("ERR %s\n", err.c_str());
+                        report_engine_err(err);
                         return 1;
                     }
                     BSlot& sl = bs[(size_t) admit_slot];

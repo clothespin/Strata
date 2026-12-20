@@ -237,9 +237,12 @@ class World:
                 from serve import telemetry
                 st.enter_context(mock.patch.object(telemetry, "gpu_reader", lambda *a, **k: Reader()))
             try:
-                from serve import server
+                from serve import server, hip_card_repair
                 st.enter_context(mock.patch.object(server, "_CARD_CLASS", [drafting.card_class(archs)]))
                 st.enter_context(mock.patch.object(server, "gpu_vram_mib", lambda gl, hip=False: {} if m.unified or vram is None else {int((gl or [0])[0]): vram}))
+                # child_env's RX 6000 graph-scheduling switch reads the test host's KFD cards / engine manifest; use the simulated machine's
+                st.enter_context(mock.patch.object(hip_card_repair, "card_archs", lambda *a, **k: {0: archs[0]} if archs else None))
+                st.enter_context(mock.patch.object(hip_card_repair, "package_archs", lambda *a, **k: list(archs) or None))
             except ImportError:                                  # serve needs its packages: a world without them still plans
                 pass
             if m.os == "macos":
