@@ -244,6 +244,9 @@ struct QsaState {
     /// S10 Shared Paged KV Pool (#9057): non-null when this state shares physical pages from a SharedKvArena.
     std::shared_ptr<SharedKvBinding> shared_kv;
     int32_t shared_kv_layer_idx = -1;
+    /// true when `idx_pooled` is the LAST array of the state's elastic pool (a --batch slot's indexer: it grows
+    /// with the K/V instead of being carved from the arena), so `qsa_state_zero` zeroes only the mapped rows.
+    bool idx_elastic = false;
     strata::kernels::KvHostPools host;
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
@@ -288,8 +291,10 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
+/// `slot_owner >= 1` (a --batch slot's state): forces a fully resident state - its K/V is elastic instead of
+/// streamed - and prices the state WITHOUT the indexer, which rides the slot's pool as its last array.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
-                         bool external_kv_pool = false, bool with_page_table = true);
+                         bool external_kv_pool = false, bool with_page_table = true, int32_t slot_owner = 0);
 int qsa_kv_format_configured();
 bool qsa_kv_rot_configured();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
@@ -303,18 +308,23 @@ void qsa_set_kv_resident(int64_t cells);
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
-/// Cells every elastic state can hold now (INT64_MAX when none is elastic).
-int64_t qsa_kv_elastic_cells();
-/// Chunks still to map for every elastic state to hold `cells` cells.
-int64_t qsa_kv_elastic_need(int64_t cells);
+/// The cells every elastic pool is mapped for at start (qsa_set_kv_elastic's init_cells): the floor a trimmed
+/// slot keeps, so a short conversation does not pay to grow again.
+int64_t qsa_kv_elastic_init();
+/// Whether any elastic pool carries `owner` (-1: the primary session's, as every pool did before --batch slots).
+bool qsa_kv_elastic_pools(int32_t owner = -1);
+/// Cells the elastic states of `owner` can hold now (INT64_MAX when the owner has no pools).
+int64_t qsa_kv_elastic_cells(int32_t owner = -1);
+/// Chunks still to map for the elastic states of `owner` to hold `cells` cells.
+int64_t qsa_kv_elastic_need(int64_t cells, int32_t owner = -1);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int32_t owner = -1);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int32_t owner = -1);
 /// The mapped chunks past `cells` cells, each handed to `f` and left mapped (STRATA_PREFILL_KV_LEND maps them a second
 /// time, for the prompt buffers).  Returns how many.
-int64_t qsa_kv_elastic_tail(int64_t cells, const std::function<void(VmmChunk)>& f);
+int64_t qsa_kv_elastic_tail(int64_t cells, const std::function<void(VmmChunk)>& f, int32_t owner = -1);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
@@ -384,7 +394,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
-                        int32_t shared_layer_idx = -1);
+                        int32_t shared_layer_idx = -1, int32_t slot_owner = 0);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

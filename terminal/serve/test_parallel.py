@@ -37,6 +37,11 @@ BDONE_MS = " 0.0" if "--zero-bdone-ms" in args else " 1.0"
 # --slotread: INFO slot_read=1, and a BGEN ... slot_read=1 whose prompt continues what its slot holds is read in the
 # slot: DONE (0 generated) and BADM <slot> 1 at once, every token of the reply a BT, BDONE ... read=<ms>
 SR = "--slotread" in args
+# --slot-context A,B,..: each slot's cells (INFO slot_context=..).  A BGEN whose prompt does not fit is refused ("ERR BGEN:"),
+# and a slot whose conversation reaches its end, short of READY's 4096, ends with BDONE ... grow
+SCTX = [int(x) for x in args[args.index("--slot-context") + 1].split(",")] if "--slot-context" in args else []
+def cap(b):
+    return SCTX[b] if b < len(SCTX) else 4096
 slot_ids = {}        # slot -> the tokens it holds after its request (the prompt and all it fed but the last)
 meta = {}            # slot -> [the request's prompt, the tokens it emitted, whether it was read in the slot]
 lines, stop = queue.Queue(), threading.Event()
@@ -51,7 +56,7 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
-      (" slot_read=1" if SR else ""), flush=True)
+      (" slot_read=1" if SR else "") + (" slot_context=" + ",".join(map(str, SCTX)) if SCTX else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -90,8 +95,12 @@ def window():        # one batch window: every active slot one token
         print(f"BT {b} {t}", flush=True)
         if b in meta:
             meta[b][1].append(t)
-        if t == 257 or produced >= max_new:
-            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
+        pos = len(meta[b][0]) + produced if b in meta else 0     # (as the engine's sl.p: the prompt and what it fed)
+        full = SCTX and b in meta and pos + 2 > cap(b)
+        if t == 257 or produced >= max_new or full:
+            fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length' if produced >= max_new else 'grow' if cap(b) < 4096 else 'length'
+            if fin == 'grow' and log:
+                log.write(f"GROW {b} {pos}\n"); log.flush()
             stopped.discard(b)
             prompt_ids, emitted, in_slot = meta.pop(b, ([], [], False))
             slot_ids[b] = prompt_ids + emitted[:-1]
@@ -140,6 +149,11 @@ while True:
             print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
             if log:
                 log.write(f"REFUSED {slot}\n"); log.flush()
+            continue
+        if slot is not None and SCTX and len(ids) > cap(slot) - 8:
+            print(f"ERR BGEN: prompt ({len(ids)} tokens) does not fit slot {slot} ({cap(slot)} cells, --slot-context)", flush=True)
+            if log:
+                log.write(f"TOOBIG {slot} {len(ids)}\n"); log.flush()
             continue
         if log:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}" + (" sr" if "slot_read=1" in f else "") + "\n"); log.flush()

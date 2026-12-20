@@ -57,8 +57,8 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/q4_opt.hpp"   // q4_opt_enabled() (a constant false outside the q4_lite build: the batch window defaults ask it)
 #ifdef STRATA_Q4_OPT
-#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/window_limits.hpp"
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -545,6 +545,37 @@ bool batch_gdn_groups_on() { static const bool v = r9700_batch_env("STRATA_BATCH
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
 bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
+// the most slot groups a batch window's GDN recurrence (and the one-row commit) takes in one gdn_step_norm_groups
+// launch: 8 as before, 16 on the Qwen4 build (q4_opt_enabled: windows of up to 16 rows, so 9..16 one-row slots no longer
+// fall back to a launch per slot); STRATA_BATCH_GDN_GROUPS_MAX=1..16 overrides (8: the previous launches, for an A/B).
+// The kernel and every group's arithmetic are the same at any count (batch_rows_parity), so the outputs are bitwise.
+// The measured configuration only (PR rule): the Qwen4 build on an sm_86 card, decided per card (the verifier's device_).
+// Rebased: the cap is also bounded by the build's window (kVerifyMaxT) - the group arrays are kVerifyMaxT wide.
+// sm_86 by device ordinal (the batch defaults' measured card), once a card
+static bool batch_dev_sm86(int dev) {
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a split can put a stage on another architecture
+    return sm86.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major == 8 && minor == 6;
+    });
+}
+static int batch_gdn_groups_max(int dev) {
+    static const int env = [] {
+        const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS_MAX");
+        if (e == nullptr) return 0;
+        const int n = std::atoi(e);
+        const int cap = std::min((int) strata::kernels::kGdnGroupsMax, (int) strata::kernels::kVerifyMaxT);
+        return n < 1 ? 1 : n > cap ? cap : n;
+    }();
+    if (env > 0) return env;
+    return strata::core::q4_opt_enabled() && batch_dev_sm86(dev)
+               ? std::min((int) strata::kernels::kGdnGroupsMax, (int) strata::kernels::kVerifyMaxT) : 8;
+}
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -2067,7 +2098,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
+    const bool dev_hits = (!batch_rec_ || batch_dev_hits_) && device_hits_active();
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -2856,7 +2887,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
-                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kGdnGroupsMax : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
+                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kGdnGroupsMax : te - tb <= batch_gdn_groups_max(device_))) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -6414,7 +6445,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.device_hits_only = (!last_batch_ || batch_dev_hits_) && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -7000,10 +7031,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
 #endif
+    // --slot-context: a slot may hold less context than the stage's own session (never more: a conversation is read there
+    // first).  Every batch-window path reads the slot's own QSA state (its K/V, page table, indexer rows, RoPE table and
+    // max_cells: the per-row position check below, the slot indexer appends), so only the layer carve must match.
     for (SessionState* x : slots) {
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
-            err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+            err = "verify: a slot's session is not carved like the stage's own (layer range, at most its context)";
             return false;
         }
     }
@@ -7073,9 +7107,67 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
+// STRATA_BATCH_GRAPH_UPDATE=N: see Verifier::adopt_batch_graph; 0: every layout keeps its own graphs (0.1.39).  Default 1 (one
+// graph per class) on the measured config - the Qwen4 build (q4_opt_enabled) on sm_86: 16 slots on the home RTX 3090 at
+// 350 W, c8 / c12 / c16 aggregate 412 / 498 / 538 -> 414 / 504 / 550 tok/s, capture median 9 -> 3 ms, 636 MiB less VRAM
+// after the run; elsewhere 0.
+static int batch_graph_update_keep(int dev) {
+    static const int env = [] { const char* e = std::getenv("STRATA_BATCH_GRAPH_UPDATE"); return e ? std::max(0, std::atoi(e)) : -1; }();
+    if (env >= 0) return env;
+    return strata::core::q4_opt_enabled() && batch_dev_sm86(dev) ? 1 : 0;
+}
+// two batch keys ([hbase, rows..., doorbell]) of one class: the same row count, base, doorbell variant and slot-run
+// pattern (which rows continue the previous row's slot), so their windows record the same launches over other slots
+static bool same_batch_class(const std::vector<int>& a, const std::vector<int>& b) {
+    if (a.size() != b.size() || a.size() < 2 || a.front() != b.front() || a.back() != b.back()) return false;
+    for (size_t i = 2; i + 1 < a.size(); ++i)
+        if ((a[i] == a[i - 1]) != (b[i] == b[i - 1])) return false;
+    return true;
+}
+
+bool Verifier::adopt_batch_graph(std::map<std::vector<int>, cudaGraphExec_t>& m, const std::vector<int>& key, cudaGraph_t graph,
+                                 cudaGraphExec_t& ex, bool lru) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    (void) m; (void) key; (void) graph; (void) ex; (void) lru;
+    return false;
+#else
+    const int keep = batch_graph_update_keep(device_);
+    if (keep < 1) return false;
+    auto donor = m.end();
+    int in_class = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (auto it = m.begin(); it != m.end(); ++it) {
+        if (it->first == key || it->second == nullptr || !same_batch_class(it->first, key)) continue;
+        ++in_class;
+        const auto u = lru ? bm_used_.find(it->first) : bm_used_.end();
+        const uint64_t t = u == bm_used_.end() ? 0 : u->second;
+        if (donor == m.end() || t < oldest) { oldest = t; donor = it; }
+    }
+    if (donor == m.end() || in_class < keep) return false;   // room for one more layout: instantiate as before
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { (void) cudaGetLastError(); return false; }   // the donor may still run
+    cudaGraphExecUpdateResultInfo info{};
+    const cudaError_t ue = cudaGraphExecUpdate(donor->second, graph, &info);
+    if (ue != cudaSuccess) {   // a different topology (e.g. a slot whose KV streams): drop the donor, instantiate fresh
+        (void) cudaGetLastError();
+        cudaGraphExecDestroy(donor->second);
+        if (lru) bm_used_.erase(donor->first);
+        m.erase(donor);
+        return false;
+    }
+    ex = donor->second;
+    donor->second = nullptr;
+    if (lru) bm_used_.erase(donor->first);
+    m.erase(donor);
+    ++bm_adopted_;
+    return true;
+#endif
+}
+
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    const uint64_t adopted0 = bm_adopted_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -7095,7 +7187,8 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = adopt_batch_graph(exec_bm_, bkey(rows, S, hbase), graph, ex, true) ||
+                      instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
     if (last_rec_bitplane_ >= 0 && S >= 1 && S <= strata::kernels::kVerifyLongT)
@@ -7104,7 +7197,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
-    std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
+    std::fprintf(stderr, "strata verify: captured the batch window over slots %s (%.1f ms%s, %zu layouts kept)\n", list.c_str(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cap0).count(),
+                 bm_adopted_ != adopted0 ? ", took over an older layout's graph" : "", exec_bm_.size());
     return true;
 }
 
@@ -7146,7 +7241,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 }
                 bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kGdnGroupsMax;
                 if (grp_commit && !nv8211_batch_wide()) {   // REVIEW-NV M3: 0.1.75.1 grouped only one-row runs, at most 8
-                    grp_commit = S <= 8;
+                    grp_commit = S <= batch_gdn_groups_max(device_);
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];
                 }
                 strata::kernels::GdnGroups gg;
@@ -7259,7 +7354,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
+    const bool made = adopt_batch_graph(commit_bm_, bkey(rows, S, hbase), graph, cex, false) ||
+                      instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
     return made;
 }

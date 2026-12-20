@@ -1175,13 +1175,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_slots64_pre75_kernel(
                                               n_chunks, cap, stride);
 }
 
-// Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+// Per-row batched form of attn_chunk_kernel_pre75 (STRATA_BATCH_ATTN_ROWS=1 with STRATA_ATTN_DAILY=1).  VC_: the
+// STRATA_ATTN_PF forms (cuda batch c4/c8: the rows take the form the one-row launch takes, the same expressions).
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
 __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
     const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc,
     float* __restrict__ part_m, float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, false, VC_>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale, part_acc,
                                               part_m, part_l, n_chunks, cap, scratch_stride);
 }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -2334,7 +2335,7 @@ int attn_pf_mode() {   // 0 off the CUDA sm_86 devices (per device: a layer spli
         // (the STRATA_ATTN_PF instances' bodies are sm_86 machine code only: a build without it runs them empty)
         cudaFuncAttributes fa{};
         const bool bin86 = good && ma == 8 && mi == 6 &&
-                           cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess && fa.binaryVersion == 86 &&
+                           cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75_pf<1, 8, false, false, 16>) == cudaSuccess && fa.binaryVersion == 86 &&
                            fa.ptxVersion == 86;   // (a compute_80 PTX JIT reports binaryVersion 86 too, with the empty body)
         if (!bin86) (void) cudaGetLastError();
         ok[dev] = bin86 ? 1 : -1;
@@ -2344,6 +2345,19 @@ int attn_pf_mode() {   // 0 off the CUDA sm_86 devices (per device: a layer spli
 }
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT or STRATA_QSA_ATTN_BATCH64=1.
+// cuda (batch c4/c8): the batch window's rows in one pre75 launch (attn_chunk_rows_pre75_kernel, each block the body of
+// its row's own launch, in the STRATA_ATTN_PF form it takes: bitwise, batch_rows_parity) by default where the PF forms
+// run (sm_86, the Qwen4 build); STRATA_BATCH_ATTN_ROWS_PRE75=0 keeps a launch per row, =1 takes it elsewhere too.
+int attn_pf_mode();
+bool pre75_rows_default() {
+    static const int env = [] { const char* v = std::getenv("STRATA_BATCH_ATTN_ROWS_PRE75"); return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1); }();
+    if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    return false;
+#else
+    return attn_pf_mode() > 0;
+#endif
+}
 bool pre75_slots_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
@@ -2852,7 +2866,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #if defined(STRATA_ATTN_PRE75_BUILT)
     bool use_pre75 = false;
     if (!per_row && pre75_attn()) {
-        if (pre75_slots_on()) use_pre75 = true;
+        if (pre75_slots_on() || pre75_rows_default()) use_pre75 = true;
         else per_row = true;
     }
 #endif
@@ -2875,6 +2889,17 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #define STRATA_ATTN_ROWS_PRE75(M) launch_pdl(attn_chunk_rows_pre75_kernel<M, 8, true>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
 #else
 #define STRATA_ATTN_ROWS_PRE75(M) launch_pdl(attn_chunk_rows_pre75_kernel<M, 2, false>, grid, dim3(THREADS), 0, st, q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+#endif
+#if !defined(__HIPCC__)
+        // cuda (batch c4/c8): int8 pools on sm_86 take the STRATA_ATTN_PF form, as each row's own launch does there
+        const int pf = kv_mode == 1 ? attn_pf_mode() : 0;
+#define STRATA_ATTN_ROWS_PF(NC, VC) attn_chunk_rows_pre75_kernel<1, NC, false, VC><<<grid, THREADS, 0, st>>>(q, rows, ids, \
+        steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
+        if (pf == 1) STRATA_ATTN_ROWS_PF(8, 16);
+        else if (pf == 2) STRATA_ATTN_ROWS_PF(2, 16);
+        else if (pf == 3) STRATA_ATTN_ROWS_PF(8, 4);
+        else
+#undef STRATA_ATTN_ROWS_PF
 #endif
         if (kv_mode == 3) STRATA_ATTN_ROWS_PRE75(3);
         else if (kv_mode == 2) STRATA_ATTN_ROWS_PRE75(2);

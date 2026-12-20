@@ -451,6 +451,9 @@ public:
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
+    /// dec2: a batch window (the slots' rows) plans its VRAM hits on the device too, when device_hits_active() (generate sets it
+    /// for a multi-slot server with no PCIe share: STRATA_BATCH_DEVICE_HITS).  The same plan and expert kernels as a solo window.
+    void set_batch_dev_hits(bool on) { batch_dev_hits_ = on; }
     bool set_adapt_gate(AdaptGate* g) {
         if (g != nullptr && (device_plan_ || device_hits_)) return false;
         adapt_gate_ = g;
@@ -589,6 +592,7 @@ private:
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
+    uint64_t bm_adopted_ = 0;               ///< batch window graphs taken over by adopt_batch_graph
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
@@ -647,6 +651,12 @@ private:
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
+    /// STRATA_BATCH_GRAPH_UPDATE=N (N >= 1): at most N captured layouts per class (row count, hand-off base, the
+    /// rows' slot-run pattern, doorbell variant); a new layout of a full class takes over the least recently used one's
+    /// executable graph with cudaGraphExecUpdate (the new capture's exact nodes) instead of instantiating another.
+    /// false: no donor, or the update was refused (the donor is then destroyed) - the caller instantiates as before.
+    bool adopt_batch_graph(std::map<std::vector<int>, cudaGraphExec_t>& m, const std::vector<int>& key, cudaGraph_t graph,
+                           cudaGraphExec_t& ex, bool lru);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured
@@ -677,6 +687,7 @@ private:
     cudaStream_t ext_stream_ = nullptr;   ///< set_stream: the stage's shared stream (not destroyed here)
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
+    bool batch_dev_hits_ = false;         ///< set_batch_dev_hits
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;

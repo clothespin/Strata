@@ -2609,7 +2609,6 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             if (sc2.ti != nullptr) ov = &o;
             else cudaGetLastError();   // (the second scratch set could not be made: the one-stream loop)
         }
-        }
     }
     const cudaStream_t ss = ov ? ov->hs : s;   // the scans' stream
     if (ov) {
@@ -5107,14 +5106,6 @@ bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_
 #endif
     return false;
 }
-static bool gr_upmix_uc_measured() {
-    static const bool measured = [] {
-        int d = 0, mj = 0, mn = 0;
-        const bool sm86 = cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6;
-        cudaGetLastError();
-        return sm86 && strata::core::q4_opt_enabled();
-    }();
 static bool gr_upmix_uc_measured(int dev) {
     static strata::core::PerDeviceFlag<> uc_dev;
     return uc_dev.get(dev, [](int d) {
