@@ -17,3 +17,6 @@ terminal/tests/data/qwen4/LICENSE-Apache-2.0.txt, http://www.apache.org/licenses
 
 The Qwen4 model weights themselves are not part of this repository. The Strata-format files (Qwen4-35B-A3B-*.strata) are derived from them and carry the
 same licence; see the model repository strata-engine/Qwen4-35B-A3B-Strata on Hugging Face.
+
+The reference chat encoder is also part of the server as `terminal/serve/encoding_qwen4.py` (revision 66faf22 of the same repository, sha256 65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7),
+an unchanged copy under the same licence. Strata's own code that uses it is `terminal/serve/qwen4_encoder.py`.

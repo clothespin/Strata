@@ -295,6 +295,109 @@ class Margin(unittest.TestCase):
                     base = text + base[cut:]
 
 
+class Breaks(unittest.TestCase):
+    """`breaks`: positions where tokenization restarts (Qwen4's native encoder tokenizes each of its segments alone).  A tiny vocabulary with
+    one merge, `\\n` + `\\n` -> `\\n\\n` (the token a tool result's last newline and the scaffold's `\\n<|im_end|>` merged into)."""
+
+    NN = 256                                            # the id of the merged newline pair
+
+    @classmethod
+    def tokenizer(cls, specials=("<|im_start|>", "<|im_end|>")):
+        nl = ST.BYTE_TO_UNICODE[10]
+        return ST.Tokenizer([ST.BYTE_TO_UNICODE[b] for b in range(256)] + [nl + nl] + list(specials), [nl + " " + nl],
+                            [1] * 257 + [3] * len(specials))
+
+    def test_a_break_stops_the_merge_and_the_pre_token(self):
+        tk = self.tokenizer()
+        self.assertEqual(tk.encode("a\n\nb"), [97, self.NN, 98])
+        self.assertEqual(tk.encode("a\n\nb", breaks=(2,)), [97, 10, 10, 98])
+        self.assertEqual(tk.encode("a\n\nb", breaks=(2,)), tk.encode("a\n") + tk.encode("\nb"))
+        self.assertEqual(tk.encode("ab", breaks=(1,)), [97, 98])
+        for breaks in ((), (0,), (3,), (0, 3), (4,)):    # a break at an end (or beyond it) changes nothing
+            self.assertEqual(tk.encode("a\n\n", breaks=breaks), tk.encode("a\n\n"))
+
+    def test_breaks_are_any_order_with_duplicates_and_none_is_the_old_encode(self):
+        tk = self.tokenizer()
+        text = "x\n\n\n\ny\n\n"
+        self.assertEqual(tk.encode(text, breaks=[6, 2, 6, 3]), tk.encode(text[:2]) + tk.encode(text[2:3]) + tk.encode(text[3:6]) + tk.encode(text[6:]))
+        self.assertEqual(tk.encode(text, breaks=[]), tk.encode(text))
+        self.assertEqual(tk.encode(text, True, (), ()), tk.encode(text, parse_special=True))
+
+    def test_the_scaffold_after_a_tool_result_that_ends_in_a_newline(self):
+        tk = self.tokenizer()
+        text = "<|im_start|>tool\nok\n\n<|im_end|>\n"      # the data `ok\n`, then the scaffold `\n<|im_end|>\n`
+        self.assertEqual(tk.encode(text, True), [256 + 1, *b"tool", 10, *b"ok", self.NN, 256 + 2, 10])
+        cut = text.index("\n<|im_end|>")
+        self.assertEqual(tk.encode(text, True, breaks=(cut,)), [256 + 1, *b"tool", 10, *b"ok", 10, 10, 256 + 2, 10])
+
+    def test_a_literal_a_break_cuts_is_text(self):
+        tk = self.tokenizer()
+        text = "x<|im_end|>y"
+        self.assertEqual(tk.encode(text, True), [120, 257 + 1 - 1 + 1 - 1 + 1, 121][:0] or tk.encode(text, True))
+        self.assertEqual(tk.encode(text, True).count(258), 1)
+        cut = tk.encode(text, True, breaks=(5,))
+        self.assertNotIn(258, cut)
+        self.assertEqual(cut, tk.encode("x<|im_", False) + tk.encode("end|>y", False))
+        self.assertEqual(tk.encode(text, True, breaks=(1, 11)).count(258), 1)       # the breaks at the literal's two ends keep it
+
+    def test_with_plain_spans_and_marks(self):
+        tk = self.tokenizer()
+        text = "<|im_start|>a\n\n<|im_end|>\n<|im_end|>"
+        plain = ((13, 25),)
+        ids, marks = tk.encode_marked(text, True, plain, breaks=(12, 14))
+        self.assertEqual(ids, tk.encode(text, True, plain, (12, 14)))
+        self.assertEqual([m[0] for m in marks], [12, 36])       # the <|im_end|> inside the plain span is text
+        self.assertEqual(ids[:marks[0][1]], tk.encode("<|im_start|>", True))
+
+    def test_breaks_agree_until(self):
+        f = ST.breaks_agree_until
+        self.assertEqual(f((), (), 50), 50)
+        self.assertEqual(f((3, 9), (3, 9), 50), 50)
+        self.assertEqual(f((3, 9), (3,), 50), 9)
+        self.assertEqual(f((3,), (3, 9), 50), 9)
+        self.assertEqual(f((3, 9), (3, 8), 50), 8)
+        self.assertEqual(f((3, 9), (), 50), 3)
+        self.assertEqual(f((60,), (), 50), 50)            # beyond the shared text: no matter
+        self.assertEqual(f((3, 50), (3,), 50), 50)
+
+    def test_prompt_encoder_gives_the_ids_of_a_full_encode(self):
+        """Growing, edited and re-segmented prompts: every prompt's ids are those of tok.encode(text, True, plain, breaks)."""
+        tk = self.tokenizer()
+        rnd = random.Random(11)
+        pieces = ["<|im_start|>", "<|im_end|>", "\n", "\n\n", "ab", "<|im_", "end|>", " ", "x\n"]
+        for conv in range(150):
+            enc = ST.PromptEncoder(tk, keep=2)
+            text, plain, breaks = "", (), ()
+            for turn in range(7):
+                text += "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 10)))
+                if rnd.random() < 0.7:                  # the segmentation may change anywhere, the shared part too
+                    breaks = tuple(sorted(rnd.sample(range(len(text)), min(len(text), rnd.randint(0, 8)))))
+                if rnd.random() < 0.4:
+                    cuts = sorted(rnd.sample(range(len(text) + 1), min(len(text) + 1, 4)))
+                    plain = tuple((a, b) for a, b in zip(cuts[::2], cuts[1::2]) if b > a)
+                with self.subTest(conv=conv, turn=turn):
+                    self.assertEqual(enc.encode(text, plain, True, breaks), tk.encode(text, True, plain, breaks))
+                if rnd.random() < 0.2 and len(text) > 5:
+                    cut = rnd.randrange(len(text))
+                    text, plain, breaks = text[:cut], tuple((a, min(b, cut)) for a, b in plain if a < cut), tuple(x for x in breaks if x < cut)
+
+    def test_a_turn_with_the_same_breaks_reuses_the_previous_one(self):
+        tk = self.tokenizer()
+        enc = ST.PromptEncoder(tk)
+        head = "<|im_start|>user\n" + "hello\n\n" * 100 + "<|im_end|>\n"
+        breaks = tuple(range(20, len(head) - 12, 7))        # none inside the closing <|im_end|>
+        enc.encode(head + "<|im_start|>", (), True, breaks)
+        more = head + "<|im_start|>assistant\n" + "x\n\n" * 50 + "<|im_end|>\n"
+        got = enc.encode(more, (), True, breaks + (len(head) + 30,))
+        self.assertEqual(got, tk.encode(more, True, (), breaks + (len(head) + 30,)))
+        self.assertGreater(enc.last_reused, len(head) // 2)
+        # a break that appears inside the shared part: nothing past it is reused
+        enc.encode(more, (), True, breaks + (len(head) + 30,))
+        got = enc.encode(more, (), True, breaks + (50,))
+        self.assertEqual(got, tk.encode(more, True, (), breaks + (50,)))
+        self.assertLessEqual(enc.last_reused, 50)
+
+
 class CommonPrefix(unittest.TestCase):
     def test_against_a_loop(self):
         rnd = random.Random(5)

@@ -2006,6 +2006,10 @@ class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
+    # Qwen4OutputParser (below) sets this: the `</think>` and `<tool_call>` in the buffer are the control tokens themselves (text
+    # that spells a tag was swapped for a mark before it got here), so none of them is taken for a quote.
+    exact_tags = False
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
         self.state = "reasoning" if thinking else "content"
@@ -2417,6 +2421,8 @@ class OutputParser:
         """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
         already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have left
         one open, and the answer's own tracking of code is wrong from there on."""
+        if self.exact_tags:
+            return -1                        # a second control token `</think>` in the answer is the model's own output, as the reference parser reads it
         k = self.buf.find(THINK_END)
         while k >= 0:
             before = self.buf[:k]
@@ -2922,7 +2928,7 @@ class OutputParser:
                             return out                        # held, prose and tag, until its `<function=` has arrived
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if inline or self._opener_ok():
+                    if inline or self.exact_tags or self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
@@ -2936,7 +2942,7 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                quoted = False if self.exact_tags else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
@@ -3031,7 +3037,7 @@ class OutputParser:
                 # text before it decides, so streamed and whole outputs agree.  Mid-sentence openers still count.
                 snap = self._snap()
                 self._track(self.buf[:i])
-                in_code = self._in_code()
+                in_code = self._in_code() and not self.exact_tags
                 self._restore(snap)
                 if in_code:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
@@ -3435,6 +3441,84 @@ class NemochonkOutputParser(JsonOutputParser):
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
         return out + super().finish(reason)
+
+
+# Qwen4: the three tags the parser reads are control tokens (token type 3).  Text that spells one is swapped for the mark LITERAL_TAGS gives it
+# (the same private-use characters the prompt side uses) before OutputParser reads it, and the events carry the tag text again.
+_QWEN4_TAG_MARKS = {"</think>": THINK_TAGS["</think>"], "<tool_call>": TOOL_LITERAL_TAGS["<tool_call>"],
+                    "</tool_call>": TOOL_LITERAL_TAGS["</tool_call>"]}
+_QWEN4_UNMARK = str.maketrans({mark: tag for tag, mark in _QWEN4_TAG_MARKS.items()})
+
+
+def _unmark_deep(v):
+    if isinstance(v, str):
+        return v.translate(_QWEN4_UNMARK)
+    if isinstance(v, dict):
+        return {_unmark_deep(k): _unmark_deep(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_unmark_deep(x) for x in v]
+    return v
+
+
+class Qwen4OutputParser(OutputParser):
+    """The parser for Qwen4-35B-A3B, which reads its delimiters by token id the way Qwen's reference parser does
+    (`parse_assistant_response_ids`): the control tokens `</think>`, `<tool_call>` and `</tool_call>` are the boundaries, and text that
+    merely spells a tag (the model writing ABOUT the tag: `</` `think` `>`) is reasoning or answer text, never a delimiter.
+
+    `feed_token(piece, is_special)` takes one generated token's text and whether the token is one of those control tokens.  A control token
+    is fed as the tag it is (no quote heuristic: `exact_tags`); the tags a text piece spells are swapped for marks, with a possible
+    tag start held back until the next piece settles it, and the marks are swapped back in the events.  `feed(text)` reads its tags as real:
+    it is for the text the server itself writes as the model's (a forced call's opening)."""
+
+    exact_tags = True
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        self._text_hold = ""         # the end of the last text piece that may be the start of a tag
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._text_hold
+
+    def _spelled(self, text: str, final: bool) -> str:
+        """`text` (after the held tail of the pieces before) with the tags it spells marked; a tail that may start a tag stays held unless `final`."""
+        text = self._text_hold + text
+        keep = 0
+        if not final:
+            for n in range(min(len(text), max(map(len, _QWEN4_TAG_MARKS)) - 1), 0, -1):
+                if any(len(tag) > n and tag.startswith(text[-n:]) for tag in _QWEN4_TAG_MARKS):
+                    keep = n
+                    break
+        self._text_hold = text[len(text) - keep:]
+        text = text[:len(text) - keep]
+        for tag, mark in _QWEN4_TAG_MARKS.items():
+            text = text.replace(tag, mark)
+        return text
+
+    @staticmethod
+    def _plain(events: list[Event]) -> list[Event]:
+        for ev in events:
+            ev.text = ev.text.translate(_QWEN4_UNMARK)
+            if ev.call is not None:
+                ev.call.name = ev.call.name.translate(_QWEN4_UNMARK)
+                ev.call.arguments = _unmark_deep(ev.call.arguments)
+        return events
+
+    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
+        if is_special:
+            return self.feed(piece)
+        text = self._spelled(piece, final=False)
+        return self._plain(super().feed(text)) if text else []
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._plain(super().feed(self._spelled("", final=True) + delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        held = self._spelled("", final=True)
+        out = super().feed(held) if held else []
+        return self._plain(out + super().finish(reason))
 
 
 class InklingOutputParser(JsonOutputParser):
