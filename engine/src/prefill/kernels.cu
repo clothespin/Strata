@@ -2905,7 +2905,6 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             if (sc2.ti != nullptr) ov = &o;
             else cudaGetLastError();   // (the second scratch set could not be made: the one-stream loop)
         }
-        }
     }
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);

@@ -591,7 +591,11 @@ struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
     int64_t n_slots = 0, page_size = 0;
+    int32_t owner = -1;
 };
+bool pool_matches_owner(const ElasticPool& p, int32_t owner) {
+    return owner < 0 ? p.owner < 0 : p.owner == owner;
+}
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
@@ -667,15 +671,23 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
-int64_t qsa_kv_elastic_cells() {
+int64_t qsa_kv_elastic_init() { return g_kv_elastic_init; }
+bool qsa_kv_elastic_pools(int32_t owner) {
+    for (const auto& p : g_pools) if (p && pool_matches_owner(*p, owner)) return true;
+    return false;
+}
+int64_t qsa_kv_elastic_cells(int32_t owner) {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools)
+        if (p && pool_matches_owner(*p, owner))
+            cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
     return cells;
 }
-int64_t qsa_kv_elastic_need(int64_t cells) {
+int64_t qsa_kv_elastic_need(int64_t cells, int32_t owner) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (const auto& p : g_pools) {
+        if (!p || !pool_matches_owner(*p, owner)) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -685,9 +697,9 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     return n;
 }
 bool qsa_kv_elastic_grow(
-    int64_t cells, const std::function<strata::core::VmmChunk()> &take) try {
+    int64_t cells, const std::function<strata::core::VmmChunk()> &take, int32_t owner) try {
     for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
+        if (p && pool_matches_owner(*p, owner) && !pool_grow(*p, cells, take)) return false;
     return DPCT_CHECK_ERROR(
                dpct::get_current_device().queues_wait_and_throw()) == 0;
 }
@@ -696,16 +708,32 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give, int32_t owner) {
     const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (auto& p : g_pools) {
+        if (!p || !pool_matches_owner(*p, owner)) continue;
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
             const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
             for (int64_t c = c1; c < end; ++c)
                 if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
+        }
+    }
+    return n;
+}
+int64_t qsa_kv_elastic_tail(int64_t cells, const std::function<void(strata::core::VmmChunk)>& f, int32_t owner) {
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (auto& p : g_pools) {
+        if (!p || !pool_matches_owner(*p, owner)) continue;
+        const int64_t slots = pool_slots(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
+            for (int64_t c = c1; c < end; ++c)
+                if (const strata::core::VmmChunk h = p->range.handle(c)) { f(h); ++n; }
         }
     }
     return n;
@@ -780,12 +808,13 @@ bool qsa_kv_rot_configured() {
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool external_kv_pool,
-                         bool with_page_table, bool external_idx_pool, bool with_indexer) {
+                         bool with_page_table, bool external_idx_pool, bool with_indexer, int32_t slot_owner) {
     // The SYCL arena shares KV pages but keeps the index local to each slot.
     if (external_idx_pool) {
         std::fprintf(stderr, "qsa_state_bytes: shared index storage is not available on SYCL\n");
         std::abort();
     }
+    (void) slot_owner;
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     uint64_t n = 0;
@@ -806,7 +835,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells, const std::shared_ptr<SharedKvArena>& shared_arena,
-                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx, bool with_indexer) {
+                        std::shared_ptr<SharedKvBinding>* shared_binding, int32_t shared_layer_idx, bool with_indexer, int32_t slot_owner) {
+    (void) slot_owner;
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells, with_indexer);
     const int64_t pages = p.pages;

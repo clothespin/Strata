@@ -2024,13 +2024,20 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
     }
 #endif
 }
+std::atomic<int> g_q8v_cap[16];      // q8_v70_on's cards by ordinal: 0 unknown, 1 no kernel, 2 Volta, 3 sm_86
+// the current card is the sm_86 one with the kernel (after q8_v70_on said yes): the pair form is measured there only
+bool q8_v70_dev_86() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
+    return g_q8v_cap[dev] == 3;
+}
 int g_q8v_force = -1;   // native_mmvq_set_q8_unroll (tests): 0 / 1 forces the unrolled Q8_0 kernel off / on (its shapes only)
 bool q8_v70_on() {
     // STRATA_Q8_V70 unset: sm_86 with the Qwen4 path takes it (the measured configuration); =0: off everywhere;
     // =1: Volta (sm_70 / sm_75) opt-in as well (sm_86 keeps its rule: a switch never widens the measured configuration)
     static const int env = [] { const char* v = std::getenv("STRATA_Q8_V70"); return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0; }();
     if (g_q8v_force == 0 || (g_q8v_force < 0 && env == 0)) return false;
-    static std::atomic<int> cap[16];   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 Volta, 3 sm_86
+    std::atomic<int>* cap = g_q8v_cap;   // the cards whose device code has the kernel: 0 unknown, 1 none, 2 Volta, 3 sm_86
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
     int c = cap[dev].load(std::memory_order_relaxed);
@@ -2087,7 +2094,7 @@ bool q8_v70_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* 
                         cudaStream_t s) {
     using F = SmallTraits<Q80Block, 8>;
     // sm_86 only: Volta's STRATA_Q8_V70=1 opt-in keeps the pair call on q8_0_pair_launch, as before the pair form
-    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on() || dev_class() != 2) return false;
+    if (s26_tsum_on() || n_out % 2 != 0 || (n_in != 2048 && n_in != 4096) || !q8_v70_on() || !q8_v70_dev_86()) return false;
     const dim3 threads(WARP, WARPS), blocks{unsigned(n_out)};   // n_out / 2 blocks a matrix
     if (n_in == 2048) q8_v70_kernel<F, NCOLS, 2, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else q8_v70_kernel<F, NCOLS, 4, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
