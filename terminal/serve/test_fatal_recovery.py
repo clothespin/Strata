@@ -99,6 +99,13 @@ class FatalRecovery(unittest.TestCase):
         e=self.engine('fatal')
         self.feed(e,['ERR verify batch: timed out at layer 3\n','BDONE 0 1 0 1 error\n'],2)
         self.assertTrue(all(q.get_nowait() is None and q.empty() for q in e.slot_q))   # only the EOF reached a slot, not the BDONE
+
+    def test_fatal_gpu_cause_survives_a_trailing_generic_err(self):
+        e=self.engine('fatal')
+        self.feed(e,['ERR verify batch: layer 28 never rang (an illegal memory access was encountered)\n',
+                     'ERR a batch window failed\n'],0)
+        self.assertTrue(e.last_err.startswith('fatal GPU error'))
+        self.assertIn('illegal memory access', e.last_err)
     def test_an_earlier_window_never_finished_is_fatal(self):
         e=self.engine('fatal')
         self.feed(e,['ERR verify: an earlier window never finished on the GPU (#267); restart the engine\n','DONE 0 1 0 1 error\n'],0)

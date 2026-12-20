@@ -729,6 +729,10 @@ def soft_landing_plan(budget, max_new):
         grace = min(grace, max(0, (max_new - budget) // 4))
     return budget - note, grace
 
+# the DONE line's drafts_<kind>=<offered>:<accepted> fields: the speculative drafts by their source (numbers only; /metrics)
+DRAFT_KINDS = ("mtp", "lookup", "dflash2")
+DRAFT_KIND_KEYS = {"drafts_" + k: k for k in DRAFT_KINDS}
+
 
 def popen(what: str, args: list, role: str = "engine", **kw):
     """#735: subprocess.Popen, but Windows' refusal to start a program (WinError 4551, or 1260 when a policy blocks it:
@@ -1302,6 +1306,35 @@ def prefill_yield_limit(value: str | None) -> int:
     return limit if limit >= 0 else 2
 
 
+# The runtime's words for a sticky GPU error (the engine's own fatal line may arrive as a plain ERR from a batch or
+# DFlash2 path).  Keep this list in step with gpu_error_text_is_fatal() in engine/src/program/generate.cpp.
+_FATAL_GPU_MARKERS = (
+    "fatal gpu error", "illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+    "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+    "device-side assert",
+)
+
+
+def fatal_gpu_text(text: str) -> bool:
+    """True when an engine error line names a sticky/fatal GPU error, not an ordinary request error."""
+    low = str(text).lower()
+    return any(marker in low for marker in _FATAL_GPU_MARKERS)
+
+
+def fatal_gpu_reason(text: str) -> str:
+    """The GPU error without the engine's `fatal GPU error:` prefix."""
+    text = str(text).strip()
+    if text.lower().startswith("fatal gpu error:"):
+        return text[len("fatal GPU error:"):].strip()
+    return text
+
+
+def fatal_gpu_err(text: str) -> str:
+    """Normalise a fatal GPU line for last_err, so the restart guard and the death note see it the same way."""
+    text = str(text).strip()
+    return text if text.lower().startswith("fatal gpu error") else "fatal GPU error: " + text
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1729,6 +1762,7 @@ class StrataEngine:
         dsv41_multi = getattr(self, "dsv41_multi", 0) > 1
         dsv41_rids = getattr(self, "_dsv41_rids", {})
         log = getattr(self, "log", None)                # retain this process's log across a restart
+        fatal_gpu_seen = None
         line = None
         for line in proc.stdout:
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
@@ -1738,6 +1772,20 @@ class StrataEngine:
                     log.flush()
                 except (OSError, ValueError):          # a closed/full log must not prevent EOF publication
                     pass
+            # Remember a fatal GPU cause even when a later generic ERR (e.g. "a batch window failed") follows it:
+            # the batch and DFlash2 paths used to print the raw CUDA text and then let the process exit normally.
+            if line.startswith("ERR ") and fatal_gpu_text(line[4:]):
+                fatal_gpu_seen = fatal_gpu_err(line[4:])
+                if self.proc is proc:
+                    self.last_err = fatal_gpu_seen
+                # A sticky GPU error leaves the context unusable.  End the engine here (as for the #267 verifier
+                # lines below): a batch/DFlash2 path that prints the raw error and returns normally would run
+                # destructors on it, which can hang until the watchdog.  The waiting request gets EOF/EngineDied.
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
             # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
                 # release_gpu_waits invalidates the verifier, even if the native
@@ -1789,7 +1837,11 @@ class StrataEngine:
             if rc is not None:
                 self._last_exit_code = rc
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
-                self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+                text = line[4:].strip()
+                if fatal_gpu_seen is not None and not fatal_gpu_text(text):
+                    self.last_err = fatal_gpu_seen      # keep the GPU cause over a trailing generic error
+                else:
+                    self.last_err = fatal_gpu_err(text) if fatal_gpu_text(text) else text
             cb = getattr(self, "_on_death_cb", None)
             if callable(cb) and rc != 0 and not getattr(self, "unloaded", False) and not getattr(self, "closing", False) and not getattr(self, "starting", False):
                 try:
@@ -1818,8 +1870,9 @@ class StrataEngine:
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
                         "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
-        if (self.last_err or "").startswith("fatal GPU error"):    # #4350: the engine ended itself; the next request starts it again
-            return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
+        why_err = (self.last_err or "").strip()
+        if fatal_gpu_text(why_err):    # #4350: the engine ended itself; the next request starts it again
+            return ("The graphics card reported a fatal error (" + fatal_gpu_reason(why_err)[:160] + "), so the engine "
                     "ended. The next request starts it again. If this repeats, please report it at github.com/Niko1221/Strata/issues "
                     "with the log.")
         rc = self.exit_code()
@@ -1852,8 +1905,11 @@ class StrataEngine:
                     "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/Strata/issues with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
-        if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
-            return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
+        if not windows and rc == -6 and not ram_in_log:  # POSIX SIGABRT is 6 (signal.SIGABRT differs on Windows, where tests simulate a POSIX PC); an abort without memory evidence does not explain the cause
+            words = engine_exit_words(rc)
+            if "SIGABRT" not in words:
+                words = "SIGABRT, signal 6"
+            return ("The engine aborted (" + words + "). Check the engine log "
                     "for the cause. If it repeats, please report it at "
                     "github.com/Niko1221/Strata/issues with the engine log.")
         if windows and not ram_in_log:
@@ -2064,6 +2120,13 @@ class StrataEngine:
         if getattr(self, "nemochonk_engine", False) and len(pos) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
             self.last.update(pred_drafted=int(pos[11]), pred_accepted=int(pos[12]))
         StrataEngine._apply_telemetry_kv(self.last, kv_tokens, accumulate=False)
+        for tok in kv_tokens:                                # drafts_<kind>=<offered>:<accepted>: the drafts by their source
+            key, eq, value = tok.partition("=")
+            if eq and key in DRAFT_KIND_KEYS:
+                offered, colon, accepted = value.partition(":")
+                if colon and offered.isdigit() and accepted.isdigit():
+                    self.last.setdefault("drafts_by_kind", {})[DRAFT_KIND_KEYS[key]] = {"offered": int(offered),
+                                                                                         "accepted": int(accepted)}
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -2596,14 +2659,14 @@ class StrataEngine:
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350 / A15 (#10781): classify ALL engine GPU-fault phrases (generate.cpp:exit_if_gpu_fatal) and chat-state-copy
-        failures as EngineDied (HTTP 503), never HTTP 400. If the error is a non-GPU-fatal first-draft failure (MTP/DFlash2),
-        raise DraftDowngradeError so the chat retries without drafts instead of failing."""
-        text = line[4:].strip()
+        failures as EngineDied (HTTP 503), never HTTP 400 — a plain ERR that carries a sticky CUDA/HIP error too (older
+        batch/DFlash2 paths printed the raw error before exiting). If the error is a non-GPU-fatal first-draft failure
+        (MTP/DFlash2), raise DraftDowngradeError so the chat retries without drafts instead of failing."""
+        text = line[4:].strip() if line.startswith("ERR") else line.strip()
         if is_gpu_fatal_error(text):
-            self.last_err = text
+            self.last_err = fatal_gpu_err(text)
             self.ended = True
-            detail = text[len("fatal GPU error:"):].strip() if text.lower().startswith("fatal gpu error:") else text
-            raise EngineDied("the GPU reported a fatal error and the engine ended: " + detail[:200])
+            raise EngineDied("the GPU reported a fatal error and the engine ended: " + fatal_gpu_reason(text)[:200])
         if is_draft_step_failure(text):
             self._draft_downgraded = True
             raise DraftDowngradeError(text[:200])
@@ -6537,7 +6600,10 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "wrapup_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
+                       "drafts_by_kind": {k: {"offered": 0, "accepted": 0} for k in DRAFT_KINDS},   # the same by source, where the engine says
+                       "busy_s": 0.0}   # wall seconds with at least one request in flight (_busy_tick_locked; accrued live, not at the end)
+        self._busy_at, self._busy_was = time.monotonic(), False
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -7367,8 +7433,9 @@ class Service:
     def _note_fatal_gpu_exit(self, code) -> None:
         """#4350 / A15 (#10781): classify any GPU-fatal phrase in engine.last_err as a fatal GPU exit."""
         why = getattr(self.engine, "last_err", None) or ""
-        if not is_gpu_fatal_error(why):
+        if not fatal_gpu_text(why):
             return
+        reason = fatal_gpu_reason(why)
         pid = getattr(getattr(self.engine, "proc", None), "pid", None)
         seen = self.__dict__.setdefault("_fatal_gpu_pids", set())
         times = self.__dict__.setdefault("_fatal_gpu_times", [])
@@ -7377,13 +7444,12 @@ class Service:
             seen.add(pid)
             times.append(now)
         times[:] = [t for t in times if now - t < self.FATAL_GPU_WINDOW_S]
-        detail = why[len("fatal GPU error:"):].strip() if why.lower().startswith("fatal gpu error:") else why
-        print(f"[strata] the GPU reported a fatal error ({detail[:160]}); the engine ended "
+        print(f"[strata] the GPU reported a fatal error ({reason[:160]}); the engine ended "
               f"(exit code {code}) and is started again; the request that was running failed and can be sent again "
               f"({len(times)} of {self.FATAL_GPU_MAX} allowed in {self.FATAL_GPU_WINDOW_S / 60:g} minutes)", flush=True)
         if len(times) >= self.FATAL_GPU_MAX:
             raise EngineDied(f"the GPU reported a fatal error {len(times)} times in {self.FATAL_GPU_WINDOW_S / 60:g} minutes, so "
-                             "the engine is not started again (the last: " + why[:160] + "). Check the graphics driver, the "
+                             "the engine is not started again (the last: " + reason[:160] + "). Check the graphics driver, the "
                              "card's temperature and power, and the log; a request after "
                              f"{self.FATAL_GPU_WINDOW_S / 60:g} minutes tries again")
 
@@ -8314,10 +8380,21 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
+    def _busy_tick_locked(self) -> None:
+        """The caller holds status_lock: the time since the last tick counts as busy when a request was in flight then, and
+        the state now is noted for the next tick.  Called after every change of what is in flight and at every scrape, so
+        strata:busy_seconds_total grows while requests run (the token and decode-time totals grow only as requests end)."""
+        now = time.monotonic()
+        if self._busy_was:
+            self.totals["busy_s"] += now - self._busy_at
+        self._busy_at = now
+        self._busy_was = bool(self.live_reqs) or bool(self.status.get("busy"))
+
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
         with self.status_lock:
+            self._busy_tick_locked()
             s, t = dict(self.status), dict(self.totals)
             running = len(self.live_reqs) or int(bool(s.get("busy")))
             prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
@@ -8343,6 +8420,8 @@ class Service:
             ("llamacpp:requests_processing", "gauge", "Requests running", running),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
             ("strata:requests_total", "counter", "Requests finished", t["requests"]),
+            ("strata:busy_seconds_total", "counter", "Wall time with at least one request in flight (reading or generating), accrued live",
+             round(t.get("busy_s", 0.0), 3)),
             ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
             ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
             ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
@@ -8362,9 +8441,14 @@ class Service:
             ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
         ]
         refused = "strata:conversation_cache_refused_total"
+        by_kind = t.get("drafts_by_kind") or {}
+        kinds = "".join(f"# HELP strata:drafts_{w}_by_kind_total Speculative draft tokens {w}, by their source\n"
+                        f"# TYPE strata:drafts_{w}_by_kind_total counter\n" +
+                        "".join(f'strata:drafts_{w}_by_kind_total{{kind="{k}"}} {by_kind[k][w]}\n' for k in sorted(by_kind))
+                        for w in ("offered", "accepted"))
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
-                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())) + kinds)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -9600,6 +9684,7 @@ class Service:
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
+                        self._busy_tick_locked()
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
@@ -10026,10 +10111,13 @@ class Service:
                                 yield "event", ev
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
-                            if dead is not None:
+                            # a closing tag that closes nothing, alone on the last line (`</br>` where the call
+                            # belongs, then the stop): held back the same way, and the end is written again once
+                            stray = hold.stray_tail() if dead is None and not hold.calls else None
+                            if dead is not None or stray is not None:
                                 from serve import hytk as _hytk
-                                names = [x for x in markup_names(hold.text) if x not in declared]
-                                kind = "rejected" if names else dead[1]
+                                names = [x for x in markup_names(hold.text) if x not in declared] if dead is not None else []
+                                kind = "stray_closer" if dead is None else "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 retry_form = ("inkling" if self.parser_cls is InklingOutputParser
                                               else "hy4" if self.parser_cls in (Hy4OutputParser, _hytk.HyOutputParser)
@@ -10068,7 +10156,9 @@ class Service:
                                         t = self.totals
                                         t["tool_markup_retries"] = t.get("tool_markup_retries", 0) + 1
                                         t["tool_calls_unread"] = t.get("tool_calls_unread", 0) + parser.unread
-                                    print(f"[strata] the reply ended in tool-call markup that is no call ({kind}"
+                                    print(("[strata] the reply ended in a stray closing tag where a call belongs ("
+                                           f"</{stray}>" if dead is None else
+                                           f"[strata] the reply ended in tool-call markup that is no call ({kind}")
                                           + (f": {', '.join(names[:3])}" if names else "") + (f", closest declared "
                                           f"{near}" if near else "") + f"; {len(dropped)} characters held back): writing "
                                           "the reply's end again once (STRATA_TOOL_MARKUP_RETRY=0 turns this off)",
@@ -10251,7 +10341,9 @@ class Service:
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 # replicas: the one this request ran on (no key without replicas)
                                 **({"replica": st["replica"]} if "replica" in st else {}),
-                                **({"caller": caller} if caller is not None else {})})
+                                **({"caller": caller} if caller is not None else {}),
+                                # the same by the drafts' source (mtp / lookup / dflash2; None: the engine did not say)
+                                "drafts_by_kind": last.get("drafts_by_kind")})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
@@ -10268,6 +10360,10 @@ class Service:
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                for k, v in (last.get("drafts_by_kind") or {}).items():
+                                    tk = t["drafts_by_kind"].setdefault(k, {"offered": 0, "accepted": 0})
+                                    tk["offered"] += v["offered"]
+                                    tk["accepted"] += v["accepted"]
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -10311,6 +10407,7 @@ class Service:
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
                                 self.status.pop("caller", None)
+                        self._busy_tick_locked()
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,

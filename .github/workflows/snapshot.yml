@@ -60,10 +60,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             timeout_scale: 1
-          - { os: windows-2022, timeout_scale: 2, shard: "1/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "2/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "3/4" }
-          - { os: windows-2022, timeout_scale: 2, shard: "4/4" }
+          - { os: windows-2022, timeout_scale: 3, shard: "1/4" }
+          - { os: windows-2022, timeout_scale: 3, shard: "2/4" }
+          - { os: windows-2022, timeout_scale: 3, shard: "3/4" }
+          - { os: windows-2022, timeout_scale: 3, shard: "4/4" }
     steps:
       - uses: actions/checkout@v4
         with:

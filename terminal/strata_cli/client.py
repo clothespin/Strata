@@ -89,6 +89,30 @@ def url_prefix(value: str) -> str:
     return value
 
 
+def _nesting_depth_exceeds(body: bytes, limit: int = 1000) -> bool:
+    """Deeply nested JSON is rejected as malformed on Python versions whose C parser no longer raises RecursionError."""
+    depth = 0
+    in_string = escaped = False
+    for byte in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5c:      # backslash
+                escaped = True
+            elif byte == 0x22:      # quote
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte in (0x5b, 0x7b):  # [ {
+            depth += 1
+            if depth > limit:
+                return True
+        elif byte in (0x5d, 0x7d):  # ] }
+            if depth:
+                depth -= 1
+    return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
@@ -137,6 +161,8 @@ class Endpoint:
             raise ClientError(f"telemetry request failed: HTTP {e.code}", http_status=e.code) from e
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
             raise ClientError(f"cannot reach Strata server: {type(e).__name__}") from e
+        if _nesting_depth_exceeds(body):
+            raise ClientError("server returned malformed JSON telemetry")
         try:
             data = json.loads(body)
         except (ValueError, UnicodeDecodeError, RecursionError) as e:
