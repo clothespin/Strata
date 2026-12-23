@@ -845,6 +845,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
 | `STRATA_ROOT_CKPT_EXACT` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROPE_TABLE_SKIP` | on / off | NVIDIA and AMD | - |
+| `STRATA_ROUTER_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROUTER_FUSED` | number | NVIDIA and AMD | - |
 | `STRATA_ROUTER_WIDE` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROUTE_PER_TOKEN` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
