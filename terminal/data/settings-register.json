@@ -11576,13 +11576,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6000,
+     "line": 6023,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6045,
+     "line": 6068,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47103,7 +47103,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 5883,
+     "line": 5906,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84517,7 +84517,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6535,
+     "line": 6558,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -84550,7 +84550,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6536,
+     "line": 6559,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -85636,7 +85636,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 5702,
+     "line": 5725,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_int"
     }
@@ -87295,7 +87295,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 5682,
+     "line": 5705,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -90075,6 +90075,44 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTER_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 5678,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/router_fuse_parity.cpp",
+     "line": 35
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "87ee00b8f4",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "87ee00b8f4",
+   "last_date": "2026-12-22",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "dec2: 1 = a one-row window router GEMV + top-8 + plan in one launch (bitwise; -1% plain on a 3090, so off)",
    "retire_after": "",
    "retired_in": ""
   },

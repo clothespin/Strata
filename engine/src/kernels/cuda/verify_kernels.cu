@@ -5669,6 +5669,29 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
     check("router_gemv_and_plan_256x8");
     return true;
 }
+// dec2: whether a one-row window's router GEMV + top-8 + plan run as one launch (router_aux_plan_t1): opt-in
+// STRATA_ROUTER_FUSE=1, CUDA sm_86, q4_lite.  Not the default: the router is 8.8 -> 6.9 us a layer (nsys node trace, plain
+// prose, rental 3090), but the shared expert (forked before the router) ran on the SMs the one-warp top-8 left idle and
+// now overlaps the routed experts' gate/up: native_gu_fused 16.9 -> 19.4 us, a layer +1.8 us, plain decode -1%
+// (183.8 / 183.1 -> 182.2 / 181.0 tok/s), MTP windows neutral.  Worth a new screen when the shared expert gets cheaper.
+bool router_aux_plan_t1_on() {
+    static const bool asked = [] { const char* v = std::getenv("STRATA_ROUTER_FUSE"); return v != nullptr && v[0] == '1'; }();
+    return asked && route_and_plan_256x8_supported() && dev_is_sm86();
+}
+bool router_aux_plan_t1(const float* x, const uint16_t* w, float* logits, const uint16_t* w_aux, float* y_aux, int n_in,
+                        int n_out, unsigned* counter, int32_t* ids, float* weights, const int32_t* res_layer,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                        long long capx, void* stream, uint32_t* plan_err) {
+    // the GEMV is bf16_f32_mmvf_aux1_kernel<256>'s: 256 threads (mmvf_block_size(2048)); not STRATA_MMVF_CHECK's mode 2
+    if (n_in != 2048 || n_out != 256 || bf16_mmvf_fast_mode() == 2 || counter == nullptr ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        return false;
+    router_aux_plan_t1_kernel<<<(unsigned) (n_out + 1), 256, 0, (cudaStream_t) stream>>>(
+        x, w, logits, w_aux, y_aux, n_in, n_out, counter, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx,
+        plan_err);
+    check("router_aux_plan_t1");
+    return true;
+}
 #elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
                                 // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv and router_aux_plan kernels are CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
