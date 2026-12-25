@@ -883,7 +883,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
 
 def trained_context(s: LaunchSettings) -> int | None:
     """The context the selected model was trained on: the family module's MAX_CONTEXT when it declares one
-    (NemoChonk and Qwen4 1M; Ling-3.2-Air 256K; Inkling-2-Mini's number lives in inkling_fit.MAX_CONTEXT). None for a family that declares none
+    (NemoChonk, Qwen4 and DeepSeek-V4.1-Flash 1M; Ling-3.2-Air 256K; Inkling-2-Mini's number lives in
+    inkling_fit.MAX_CONTEXT). None for a family that declares none
     (the Flash-Next shared table): check_context keeps its 256K rule there, the one setup extends with rope scaling."""
     try:
         if s.family == "nemochonk":
@@ -892,6 +893,14 @@ def trained_context(s: LaunchSettings) -> int | None:
         if s.family == "qwen4-35b-a3b":
             from strata_control import qwen4_family
             return int(qwen4_family.MAX_CONTEXT)
+        if s.family == "deepseek41":
+            # 1M is the model's native window (huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214;
+            # dsv41_family.MAX_CONTEXT), and the strata-dsv41 engine runs it with --max-context alone -
+            # dsv41_fit.launch_plan adds no rope scaling. Without this case the family fell through to
+            # the shared 256K rule and warned about a rope extension that never happens (Ian, 2026-12-23:
+            # the warning and docs/DEEPSEEK41.md were stale).
+            from strata_control import dsv41_family
+            return int(dsv41_family.MAX_CONTEXT)
         if s.family == "ling-3.2-air":
             from strata_control import ling32_family
             return int(ling32_family.MAX_CONTEXT)
