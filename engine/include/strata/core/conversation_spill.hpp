@@ -576,6 +576,7 @@ public:
             finish_read(serial, false, false);
             throw;
         }
+        if (ram_short) *ram_short = !ok && status.error == SessionError::memory;  // refused only for RAM: the entry stays, readable once RAM allows
         finish_read(serial, ok, !keep || status.error == SessionError::invalid);
         if (ok) out = std::move(image);
         return ok;
@@ -618,15 +619,19 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (entries_.empty()) return {};
         std::vector<size_t> out;
-        if (ns_.persistent() && manifest_ != SessionDigest{}) return out;
-        for (size_t i = entries_.size(); i-- > 0;)
+        for (size_t i = entries_.size(); i-- > 0;) {
             if (keep_serial != 0 && entries_[i].serial == keep_serial) continue;
-            else
 #ifdef STRATA_WITH_LOOP
-            if (!entries_[i].readers && superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (entries_[i].readers || !superseded_by(entries_[i], ids, imgs, cvec, loop_key, checks)) continue;
 #else
-            if (!entries_[i].readers && superseded_by(entries_[i], ids, imgs, cvec, checks)) { out.push_back(entries_[i].live.ids.size()); drop_locked(i); }
+            if (entries_[i].readers || !superseded_by(entries_[i], ids, imgs, cvec, checks)) continue;
 #endif
+            // #11200: on a persistent tier an equal-length identical snapshot is not extended and keeps its SSD copy
+            // (a rewritten tail of the same length is still superseded, and a strictly longer one always is).
+            if (ns_.persistent() && entries_[i].live.ids.size() == ids.size() && entries_[i].live.ids == ids) continue;
+            out.push_back(entries_[i].live.ids.size());
+            drop_locked(i);
+        }
         return out;
     }
     /// Drops every entry and keeps the tier open (#879: after non-finite logits no parked conversation is kept).  Returns how many.
