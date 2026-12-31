@@ -20568,7 +20568,7 @@ int main(int argc, char** argv) {
         }
         // adaptive slot drafts: the drafters (and their residual buffers) no slot holds now
         std::vector<std::unique_ptr<strata::core::MtpDrafter>> bm_free_dr;
-        std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> bm_free_rows;
+        std::vector<std::unique_ptr<float, void(*)(float*)>> bm_free_rows;   // (the same deleter type as slot_mtp_rows: bm_release moves rows between the two)
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
