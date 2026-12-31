@@ -297,8 +297,22 @@ def step_cmake(ctx):
             r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
             return finish(r, rc if rc is not None else 1, rc is None, log)
     junit = ctx.scratch.path("ctest.xml")
-    rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
-                     "--timeout", "120", "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
+    # The fork's machine gates (terminal/machine_test_gates.py): tests for a family this box does not run are left
+    # out of the CTest run here too (STRATA_TEST_AMD=1 brings them back).
+    excludes = []
+    try:
+        _term = os.path.join(ROOT, "terminal")
+        if _term not in sys.path:
+            sys.path.insert(0, _term)
+        from machine_test_gates import ctest_excludes
+        excludes = ctest_excludes()
+    except ImportError:
+        pass
+    ctest_cmd = [shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
+                 "--timeout", "120", "--no-tests=error", "--output-junit", junit]
+    if excludes:
+        ctest_cmd += ["-E", "|".join(excludes)]
+    rc, _ = run_cmd(ctest_cmd, ROOT, env, max(30, t - (time.time() - t0)), log)
     r.seconds = time.time() - t0
     if rc is None:
         return finish(r, 1, True, log)
