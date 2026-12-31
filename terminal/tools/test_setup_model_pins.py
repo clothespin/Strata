@@ -272,6 +272,8 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     '`rehost`: applied only to shipped Hugging Face sources (e.g. setup.hf_rehost for HF_ENDPOINT, #11548); custom sources stay as written."""')  # nemochonk_family.py docstring
         # The names a person chooses from ("strata downloads source"); setup.py knows the addresses (behind acquisition.require).
         harmless += ('choices=("auto", "huggingface", "modelscope")', 'return ["auto", "huggingface", "modelscope"]')
+        # settings.py trained_context(): the deepseek41 comment names the model's HF page (opens nothing; a3119c039).
+        harmless += ("            # 1M is the model's native window (huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214;",)
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
             for p in (ROOT / folder).rglob("*.py"):
