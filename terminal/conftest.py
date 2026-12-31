@@ -222,3 +222,20 @@ def pytest_terminal_summary(terminalreporter):
     terminalreporter.section("network guard: allowances used")
     for test_id, which, address in sorted(set(_allowed)):
         terminalreporter.write_line(f"{test_id}   {which}   {address}")
+
+
+def pytest_collection_modifyitems(session, config, items):
+    """Skip the tests that reach for a platform or a family this box does not have (machine_test_gates.py,
+    fork-local).  A skip is a statement about the box, so a machine that has the capability runs them as they are."""
+    import sys as _sys
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    try:
+        from machine_test_gates import skip_reason
+    except ImportError:
+        return
+    for item in items:
+        reason = skip_reason(item.path.name, item.name)
+        if reason:
+            item.add_marker(_pytest.mark.skip(reason=reason))
