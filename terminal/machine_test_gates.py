@@ -45,8 +45,6 @@ _ONLY_ON = {
     "test_mac_pre26_metal_env.py": on_macos,       # the Metal environment of a macOS 15 box
     "test_setup_mac.py": on_macos,                 # the Mac install
     "test_setup_qwen4_mac.py": on_macos,           # the Mac Qwen4 setup
-    "test_install_path_step.py": on_windows,       # the PATH through the registry
-    "test_hardware_stall_7183.py": on_windows,     # powershell and the display adapters
     "test_setup_gbk_adapters.py": on_windows,      # the GBK code page of a Windows console
 }
 
