@@ -577,7 +577,8 @@ public:
             throw;
         }
         if (ram_short) *ram_short = !ok && status.error == SessionError::memory;  // refused only for RAM: the entry stays, readable once RAM allows
-        finish_read(serial, ok, !keep || status.error == SessionError::invalid);
+        // #8357 (Q4-73): a refusal only for RAM keeps the entry in either tier - the file is intact and reads back once RAM allows.
+        finish_read(serial, ok, status.error != SessionError::memory && (!keep || status.error == SessionError::invalid));
         if (ok) out = std::move(image);
         return ok;
     }
